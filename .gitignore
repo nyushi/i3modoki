@@ -1,0 +1,13 @@
+.local/
+.build/
+.lab/
+.DS_Store
+local-app/
+logs/
+dist/
+dist-*/
+*.zip
+/PROMPT.md
+/KEYBINDINGS-CHANGE.md
+/LAST_MESSAGE.md
+/TRIAL*.md

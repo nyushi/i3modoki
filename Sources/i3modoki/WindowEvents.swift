@@ -1,0 +1,200 @@
+import AppKit
+import ApplicationServices
+
+// All observer callbacks and the window registry live on the main run loop.
+final class WindowEvents {
+    private let wm: Windows
+    private let fixture: pid_t?
+    private var observers = [pid_t:AXObserver]()
+    private var tokens = [NSObjectProtocol]()
+    private var dirty = Set<pid_t>()
+    private var displayWork: DispatchWorkItem?
+    private var mouseMonitor: Any?
+    private var drag: Windows.Drag?
+    private var dragged = false
+    private var retry: DispatchWorkItem?
+    private var raisePending = false
+    private var lastRaise = -Double.infinity
+
+    // Coalesce activation and focus events. Ignore echoes from AXRaise.
+    func requestRaise() {
+        guard fixture == nil, !wm.overviewActive, !raisePending, wm.hasGlobalFloats,
+              ProcessInfo.processInfo.systemUptime - lastRaise > 0.035 else { return }
+        raisePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.raisePending = false
+            self.lastRaise = ProcessInfo.processInfo.systemUptime
+            self.wm.raiseGlobalFloats()
+            self.retry?.cancel()
+            let check = DispatchWorkItem { [weak self] in
+                guard let self, !self.wm.overviewActive, NSEvent.pressedMouseButtons == 0 else { return }
+                self.lastRaise = ProcessInfo.processInfo.systemUptime
+                self.wm.raiseGlobalFloats()
+            }
+            self.retry = check
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.12,execute:check)
+        }
+    }
+
+    private var stackAudit: Timer?
+    private var audit: Timer?
+    private var pending: DispatchWorkItem?
+
+    init(_ wm: Windows, fixture: pid_t? = nil) {
+        self.wm = wm
+        self.fixture = fixture
+    }
+
+    func start() {
+        guard AXIsProcessTrusted() else { return }
+        if let fixture { attach(fixture); return }
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching:[.leftMouseDown,.leftMouseDragged,.leftMouseUp]) { [weak self] event in
+            guard let self else { return }
+            guard !self.wm.overviewActive else { self.drag = nil; return }
+            switch event.type {
+            case .leftMouseDown:
+                self.dragged = false
+                self.drag = event.cgEvent.flatMap { self.wm.beginDrag(at:$0.location) }
+            case .leftMouseDragged:
+                guard let drag = self.drag, let point = event.cgEvent?.location else { return }
+                self.dragged = true
+                self.wm.updateDrag(drag,at:point)
+            case .leftMouseUp:
+                if !self.dragged { self.wm.syncFocus(clicked:true) }
+                defer { self.drag = nil; self.dragged = false; self.requestRaise() }
+                guard self.dragged, let drag = self.drag, let point = event.cgEvent?.location else {
+                    self.wm.cancelPreview()
+                    return
+                }
+                self.wm.updateDrag(drag,at:point,ending:true)
+            default: break
+            }
+        }
+        stackAudit = Timer.scheduledTimer(withTimeInterval:0.5,repeats:true) { [weak self] _ in
+            self?.wm.checkGlobalStack()
+        }
+        // Some apps omit AX destroy notifications. Check only managed apps.
+        audit = Timer.scheduledTimer(withTimeInterval:1.5,repeats:true) { [weak self] _ in
+            guard let self, !self.wm.arranging, !self.wm.overviewActive, self.pending == nil else { return }
+            for w in self.wm.order where self.wm.spaces.visible(self.wm.spaces.owner[w]) {
+                var pid: pid_t = 0
+                if AXUIElementGetPid(w.ax,&pid) == .success { self.schedule(pid) }
+            }
+        }
+        NotificationCenter.default.addObserver(self,selector:#selector(displayChanged),
+            name:NSApplication.didChangeScreenParametersNotification,object:nil)
+        let nc = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didLaunchApplicationNotification,
+                     NSWorkspace.didActivateApplicationNotification,
+                     NSWorkspace.didHideApplicationNotification,
+                     NSWorkspace.didUnhideApplicationNotification,
+                     NSWorkspace.didTerminateApplicationNotification] {
+            tokens.append(nc.addObserver(forName:name,object:nil,queue:.main) { [weak self] note in
+                guard let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.processIdentifier != getpid() else { return }
+                let pid = app.processIdentifier
+                if note.name == NSWorkspace.didTerminateApplicationNotification {
+                    self.detach(pid)
+                } else { self.attach(pid) }
+                self.schedule(pid)
+                self.requestRaise()
+            })
+        }
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            attach(app.processIdentifier)
+        }
+    }
+
+    @objc private func displayChanged() {
+        displayWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.wm.arranging || self.wm.overviewActive { self.displayChanged(); return }
+            self.wm.scan(quick:true)
+            self.wm.apply()
+        }
+        displayWork = work
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.45,execute:work)
+    }
+
+    private func attach(_ pid: pid_t) {
+        guard pid > 0, pid != getpid(), observers[pid] == nil else { return }
+        var result: AXObserver?
+        let code = AXObserverCreate(pid, { observer, element, _, context in
+            guard let context else { return }
+            let events = Unmanaged<WindowEvents>.fromOpaque(context).takeUnretainedValue()
+            events.requestRaise()
+            var id: pid_t = 0
+            if AXUIElementGetPid(element,&id) == .success { events.schedule(id) }
+            else if let owner = events.observers.first(where: { $0.value === observer }) {
+                events.schedule(owner.key)
+            }
+        }, &result)
+        guard code == .success, let observer = result else { return }
+        let root = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(root,0.15)
+        var subscribed = false
+        for name in [kAXWindowCreatedNotification,kAXUIElementDestroyedNotification,
+                     kAXWindowMiniaturizedNotification,kAXWindowDeminiaturizedNotification,
+                     kAXFocusedWindowChangedNotification] {
+            if AXObserverAddNotification(observer,root,name as CFString,
+                                         Unmanaged.passUnretained(self).toOpaque()) == .success {
+                subscribed = true
+            }
+        }
+        guard subscribed else { return }
+        observers[pid] = observer
+        CFRunLoopAddSource(CFRunLoopGetMain(),AXObserverGetRunLoopSource(observer),.commonModes)
+    }
+
+    private func detach(_ pid: pid_t) {
+        if let observer = observers.removeValue(forKey:pid) {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(),AXObserverGetRunLoopSource(observer),.commonModes)
+        }
+    }
+
+    private func schedule(_ pid: pid_t) {
+        guard fixture == nil || fixture == pid else { return }
+        dirty.insert(pid)
+        if pending != nil { return }
+        let work = DispatchWorkItem { [weak self] in self?.flush() }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.08,execute:work)
+    }
+
+    private func flush() {
+        pending = nil
+        guard let first = dirty.first else { return }
+        if wm.arranging || wm.overviewActive || (dragged && NSEvent.pressedMouseButtons != 0) { schedule(first); return }
+        let pids = dirty
+        dirty.removeAll()
+        wm.syncFocus()
+        let before = wm.order
+        wm.scan(quick:true, only:pids)
+        if before != wm.order || wm.visibilityChanged() {
+            Trace.log("visibility ws=\(wm.spaces.current) before=\(before.count) after=\(wm.order.count)")
+            NSLog("window event before=%d after=%d",before.count,wm.order.count)
+            wm.apply()
+        }
+    }
+
+    func beforeSwitch() {
+        if let fixture { dirty.insert(fixture) }
+        else if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier { dirty.insert(pid) }
+        wm.scan(quick:true,only:dirty)
+        dirty.removeAll()
+    }
+
+    deinit {
+        if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
+        retry?.cancel()
+        stackAudit?.invalidate()
+        audit?.invalidate()
+        NotificationCenter.default.removeObserver(self)
+        displayWork?.cancel()
+        pending?.cancel()
+        tokens.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        for pid in Array(observers.keys) { detach(pid) }
+    }
+}

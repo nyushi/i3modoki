@@ -1,0 +1,408 @@
+import AppKit
+import Carbon
+import Core
+
+enum Command {
+    case select(Int), send(Int), focus(Direction), move(Direction), toggleFloating, toggleGlobal, overview, cycleDisplay
+}
+
+struct Bindings {
+    let digits = [kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5,
+                  kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
+    var directions: [(Int, Direction)] = [
+        (kVK_ANSI_H, .left), (kVK_ANSI_J, .down), (kVK_ANSI_K, .up), (kVK_ANSI_L, .right)
+    ]
+    var primary = cmdKey
+    var modified = cmdKey | shiftKey
+}
+
+final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
+    let windows = Windows()
+    private var overview: Overview?
+    lazy var events = WindowEvents(windows)
+    private var pending = SwitchQueue()
+    private var pendingDirection: Int?
+    let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    var commands = [Int: Command]()
+    var keys = [EventHotKeyRef]()
+
+    private let bundled = Bundle.main.bundleURL.pathExtension == "app"
+    private var active = false
+    private var restoring = false
+    private var readyToQuit = false
+    private var startWhenTrusted = false
+    private var monitor: Timer?
+    private var handler: EventHandlerRef?
+    private var registrationFailures = 0
+    private var displayKey: EventHotKeyRef?
+    private var displayKeyFailed = false
+
+    private func updateDisplayKey() {
+        let needed = active && handler != nil && windows.spaces.shown.count > 1
+        if !needed {
+            if let displayKey { UnregisterEventHotKey(displayKey) }
+            displayKey = nil
+            displayKeyFailed = false
+            commands[500] = nil
+        } else if displayKey == nil && !displayKeyFailed {
+            let id = EventHotKeyID(signature:0x49334D31,id:500)
+            let code = RegisterEventHotKey(UInt32(kVK_Tab),UInt32(optionKey),id,
+                                            GetApplicationEventTarget(),0,&displayKey)
+            displayKeyFailed = code != noErr || displayKey == nil
+            if !displayKeyFailed { commands[500] = .cycleDisplay }
+            Trace.log("register option-tab result=\(code)")
+        }
+    }
+    private var message: String?
+    private var settingsURL: URL {
+        Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("i3modoki.json")
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let menu = NSMenu()
+        menu.delegate = self
+        status.menu = menu
+        windows.onIdle = { [weak self] in self?.idle() }
+        monitor = Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in
+            guard let self else { return }
+            if !AXIsProcessTrusted() && self.active {
+                self.suspend()
+                self.startWhenTrusted = true
+            } else if AXIsProcessTrusted() && self.startWhenTrusted {
+                self.startWhenTrusted = false
+                self.start()
+            }
+            self.updateTitle()
+        }
+        updateTitle()
+        if !bundled { start(); return }
+        let options = try? Settings.load(Data(contentsOf:settingsURL))
+        if options?.startOnLaunch ?? true {
+            if AXIsProcessTrusted() { start() }
+            else { startWhenTrusted = true }
+        }
+    }
+
+    private func idle() {
+        updateTitle()
+        guard active else { return }
+        events.requestRaise()
+        if let n = pending.take() { selectWorkspace(n) }
+        else if let key = pendingDirection {
+            pendingDirection = nil
+            handle(key)
+        }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        func item(_ title: String, _ action: Selector? = nil) -> NSMenuItem {
+            let entry = menu.addItem(withTitle:title,action:action,keyEquivalent:"")
+            entry.target = self
+            return entry
+        }
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+        let name = Bundle.main.object(forInfoDictionaryKey:"CFBundleName") as? String ?? "i3modoki"
+        _ = item("\(name)   \(version)   ·   " + (restoring ? "Restoring" : active ? "Running" : "Stopped"))
+        if let issue = message ?? windows.lastIssue { _ = item(issue) }
+        if displayKeyFailed { _ = item("Could not register ⌥Tab") }
+        if registrationFailures > 0 { _ = item("Shortcuts unavailable  ·  \(registrationFailures)") }
+        menu.addItem(.separator())
+        if !AXIsProcessTrusted() {
+            _ = item("Request Accessibility Access…",#selector(requestPermission))
+        } else if !active {
+            _ = item("Start Tiling",#selector(start))
+        } else {
+            let ws = NSMenu()
+            let send = NSMenu()
+            for n in Array(workspaceNumbers.dropFirst()) + [0] {
+                for (sub,action) in [(ws,#selector(selectItem(_:))),(send,#selector(sendItem(_:)))] {
+                    let entry = sub.addItem(withTitle:"\(n)    ·    \(windows.counts(n)) \(windows.counts(n) == 1 ? "window" : "windows")",action:action,keyEquivalent:"")
+                    entry.target = self
+                    entry.tag = n
+                    if windows.spaces.current == n { entry.state = .on }
+                }
+            }
+            _ = item("Show All Windows",#selector(showOverview))
+            item("Workspaces").submenu = ws
+            item("Move Window to Workspace").submenu = send
+            menu.addItem(.separator())
+            _ = item("Rescan and Tile",#selector(refresh))
+            if windows.spaces.shown.count > 1 {
+                _ = item("Swap with Next Display    ⌥Tab",#selector(cycleDisplay))
+            }
+            let mode = windows.focusedMode
+            item("Floating",#selector(floating)).state = mode.isFloating ? .on : .off
+            item("Global when Floating",#selector(globalMode)).state = mode.isGlobal ? .on : .off
+            menu.addItem(.separator())
+            _ = item("Pause and Show All Windows",#selector(pause))
+        }
+        if bundled { _ = item("Reveal Settings in Finder",#selector(showSettings)) }
+        _ = item("Restore Original Layout and Quit",#selector(undo))
+        _ = item("Show All Windows and Quit",#selector(quit))
+    }
+
+    @objc func showSettings() { NSWorkspace.shared.activateFileViewerSelecting([settingsURL]) }
+    @objc func selectItem(_ sender:NSMenuItem) { selectWorkspace(sender.tag) }
+    @objc func sendItem(_ sender:NSMenuItem) { sendWindow(sender.tag) }
+    @objc func requestPermission() {
+        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        _ = AXIsProcessTrustedWithOptions([key:true] as CFDictionary)
+    }
+
+    @objc func start() {
+        guard !active, !restoring, AXIsProcessTrusted() else { updateTitle(); return }
+        message = nil
+        if NSWorkspace.shared.runningApplications.contains(where: { $0.localizedName == "AeroSpace" }) {
+            message = "Quit AeroSpace before starting"
+            updateTitle()
+            return
+        }
+        var options = Settings()
+        if bundled && FileManager.default.fileExists(atPath:settingsURL.path) {
+            do { options = try Settings.load(Data(contentsOf:settingsURL)) }
+            catch { message = "Check i3modoki.json for errors"; updateTitle(); return }
+        }
+        if bundled { windows.hideApps = options.hideApps }
+        windows.floatingApps = Set(options.floatingApps)
+        var bindings = Bindings()
+        switch options.modifier {
+        case .command: bindings.primary = cmdKey
+        case .option: bindings.primary = optionKey
+        case .control: bindings.primary = controlKey
+        case .commandOption: bindings.primary = cmdKey | optionKey
+        }
+        bindings.modified = bindings.primary | shiftKey
+        windows.scan()
+        windows.syncFocus()
+        windows.recoverTrial()
+        active = true
+        events.start()
+        overview = Overview(windows) { [weak self] in self?.updateTitle() }
+        install(bindings)
+        if bundled || CommandLine.arguments.contains("--balance") {
+            windows.apply()
+        }
+        updateTitle()
+    }
+
+    private func suspend() {
+        windows.cancelStackChecks()
+        windows.cancelPreview()
+        active = false
+        updateDisplayKey()
+        overview = nil
+        windows.overviewActive = false
+        pendingDirection = nil
+        _ = pending.take()
+        keys.forEach { UnregisterEventHotKey($0) }
+        keys.removeAll()
+        commands.removeAll()
+        if let handler { RemoveEventHandler(handler) }
+        handler = nil
+        registrationFailures = 0
+        events = WindowEvents(windows)
+    }
+
+    private var restoreOnExit = false
+    @objc func pause() {
+        suspend()
+        restoring = true
+        updateTitle()
+        windows.restoreSession(original:false) { ok in
+            self.restoring = false
+            if !ok { self.message = "Some windows could not be restored" }
+            self.updateTitle()
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if readyToQuit { return .terminateNow }
+        if restoring { return .terminateCancel }
+        suspend()
+        restoring = true
+        updateTitle()
+        func restore() {
+            if windows.arranging {
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.05,execute:restore)
+                return
+            }
+            windows.restoreSession(original:restoreOnExit) { ok in
+                if !ok {
+                    let alert = NSAlert()
+                    alert.messageText = "Some windows could not be restored"
+                    alert.informativeText = "Reopen the windows from the Dock or cancel to stay paused."
+                    alert.addButton(withTitle:"Cancel")
+                    alert.addButton(withTitle:"Quit Anyway")
+                    if alert.runModal() != .alertSecondButtonReturn {
+                        self.restoring = false
+                        self.updateTitle()
+                        sender.reply(toApplicationShouldTerminate:false)
+                        return
+                    }
+                }
+                self.readyToQuit = true
+                sender.reply(toApplicationShouldTerminate:true)
+            }
+        }
+        restore()
+        return .terminateLater
+    }
+
+    func updateTitle() {
+        updateDisplayKey()
+        let numbers = windows.spaces.shown.map { n in
+            windows.spaces.shown.count > 1 && n == windows.spaces.current ? "[\(n)]" : String(n)
+        }.joined(separator:" ")
+        let title = !AXIsProcessTrusted() ? "i3modoki Access Required" : restoring ? "i3modoki …" :
+            windows.overviewActive ? "i3modoki Overview" : active ? "i3modoki \(numbers)" : "i3modoki Stopped"
+        let issue = message ?? windows.lastIssue
+        status.button?.title = title + (issue != nil || displayKeyFailed || registrationFailures > 0 ? " !" : "")
+        status.button?.toolTip = issue ?? (Bundle.main.infoDictionary?["CFBundleName"] as? String)
+    }
+    @objc func showOverview() { overview?.open() }
+    @objc func cycleDisplay() {
+        guard windows.spaces.shown.count > 1 else { return }
+        windows.syncFocus()
+        windows.rememberFocus()
+        events.beforeSwitch()
+        windows.cycleDisplay()
+        updateTitle()
+    }
+    @objc func undo() { restoreOnExit = true; NSApp.terminate(nil) }
+    @objc func refresh() { windows.scan(); windows.apply(); updateTitle() }
+    @objc func floating() { windows.toggleMode(windows.focused,global:false) }
+    @objc func globalMode() { windows.toggleMode(windows.focused,global:true) }
+    @objc func quit() { restoreOnExit = false; NSApp.terminate(nil) }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        !restoring && !windows.arranging && (!windows.overviewActive || menuItem.action == #selector(quit))
+    }
+
+    private func selectWorkspace(_ n: Int) {
+        windows.syncFocus()
+        guard n != windows.spaces.current else { return }
+        windows.rememberFocus()
+        let start = ProcessInfo.processInfo.systemUptime
+        events.beforeSwitch()
+        let scanned = ProcessInfo.processInfo.systemUptime
+        let alreadyShown = windows.spaces.visible(n)
+        windows.spaces.select(n)
+        updateTitle()
+        if !alreadyShown { windows.apply(switching: true) }
+        windows.returnFocus()
+        NSLog("switch workspace=%d scan_ms=%.1f dispatch_ms=%.1f pendingLayout=%d", n,
+              (scanned-start)*1000, (ProcessInfo.processInfo.systemUptime-start)*1000,
+              windows.arranging ? 1 : 0)
+    }
+
+    private func sendWindow(_ n: Int) {
+        windows.syncFocus()
+        guard let focus = windows.focused, n != windows.spaces.current else { return }
+        windows.discoverFocus(focus)
+        events.beforeSwitch()
+        guard windows.spaces.owner[focus] == windows.spaces.current else { return }
+        windows.spaces.move(focus,to:n)
+        windows.apply()
+        windows.returnFocus()
+    }
+
+    func handle(_ id: Int) {
+        guard active else { return }
+        guard AXIsProcessTrusted() else { updateTitle(); return }
+        guard !windows.overviewActive, let command = commands[id] else { return }
+        windows.cancelPreview()
+        windows.syncFocus()
+        Trace.log("command=\(command) ws=\(windows.spaces.current) busy=\(windows.arranging)")
+        if windows.arranging {
+            switch command {
+            case .select(let n):
+                pendingDirection = nil
+                pending.request(n)
+            case .focus, .move, .toggleFloating, .toggleGlobal, .cycleDisplay:
+                _ = pending.take()
+                pendingDirection = id
+            case .send, .overview: break
+            }
+            return
+        }
+        if case .select(let n) = command { selectWorkspace(n); return }
+        let start = ProcessInfo.processInfo.systemUptime
+        let focus = windows.focused
+        windows.discoverFocus(focus)
+        switch command {
+        case .cycleDisplay: cycleDisplay()
+        case .overview: showOverview()
+        case .toggleFloating: windows.toggleMode(focus,global:false)
+        case .toggleGlobal: windows.toggleMode(focus,global:true)
+        case .select: return
+        case .send(let n):
+            sendWindow(n)
+        case .focus(let d): windows.navigate(from: focus, toward: d, moving: false)
+        case .move(let d): windows.navigate(from: focus, toward: d, moving: true)
+        }
+        events.requestRaise()
+        NSLog("command %@ dispatch_ms=%.1f", String(describing:command),
+              (ProcessInfo.processInfo.systemUptime-start)*1000)
+        updateTitle()
+    }
+
+    func install(_ bindings: Bindings) {
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                                 eventKind: UInt32(kEventHotKeyPressed))
+        let result = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
+            var key = EventHotKeyID()
+            let code = GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                                         EventParamType(typeEventHotKeyID), nil,
+                                         MemoryLayout<EventHotKeyID>.size, nil, &key)
+            guard code == noErr, key.signature == 0x49334D31, let context else {
+                return OSStatus(eventNotHandledErr)
+            }
+            Unmanaged<Delegate>.fromOpaque(context).takeUnretainedValue().handle(Int(key.id))
+            return noErr
+        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
+        guard result == noErr else { message = "Could not register keyboard shortcuts"; NSLog("Handler error %d", result); return }
+        func register(_ key: Int, _ modifiers: Int, _ command: Command) {
+            let number = commands.count + 1
+            let id = EventHotKeyID(signature: 0x49334D31, id: UInt32(number))
+            var ref: EventHotKeyRef?
+            let err = RegisterEventHotKey(UInt32(key), UInt32(modifiers), id,
+                                          GetApplicationEventTarget(), 0, &ref)
+            guard let ref, err == noErr else {
+                registrationFailures += 1
+                NSLog("Hotkey %@ key=%d modifiers=%d registration error %d",
+                      String(describing: command), key, modifiers, err)
+                return
+            }
+            commands[number] = command
+            keys.append(ref)
+        }
+
+        register(kVK_ANSI_E, bindings.modified, .overview)
+        register(kVK_Space, bindings.modified, .toggleFloating)
+        register(kVK_ANSI_G, bindings.primary, .toggleGlobal)
+        for (number, key) in zip(workspaceNumbers, bindings.digits) {
+            register(key, bindings.primary, .select(number))
+            register(key, bindings.modified, .send(number))
+        }
+        for (key, direction) in bindings.directions {
+            register(key, bindings.primary, .focus(direction))
+            register(key, bindings.modified, .move(direction))
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let displayKey { UnregisterEventHotKey(displayKey) }
+        keys.forEach { UnregisterEventHotKey($0) }
+        windows.restoreAll()
+    }
+}
+
+#if DEBUG
+labEntry()
+#endif
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = Delegate()
+app.delegate = delegate
+app.run()

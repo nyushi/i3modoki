@@ -1,0 +1,80 @@
+public struct VerifiedLayouts<ID: Equatable> {
+    private var entries: [Int: (screens: [Rect], ids: [ID], frames: [Rect])] = [:]
+    public init() {}
+
+    public mutating func record(_ n: Int, _ screens: [Rect], _ ids: [ID], _ frames: [Rect]) {
+        entries[n] = (screens, ids, frames)
+    }
+
+    public func matches(_ n: Int, _ screens: [Rect], _ ids: [ID], _ frames: [Rect]) -> Bool {
+        guard let entry = entries[n] else { return false }
+        return entry.screens == screens && entry.ids == ids && entry.frames == frames
+    }
+}
+
+public struct SwitchQueue {
+    private var pending: Int?
+    public init() {}
+    public mutating func request(_ n: Int) { pending = n }
+    public mutating func take() -> Int? {
+        defer { pending = nil }
+        return pending
+    }
+}
+public func canHideTogether(_ owners: [Int?], current: Int) -> Bool {
+    !owners.isEmpty && owners.allSatisfy { $0 != nil && $0 != current }
+}
+
+public func pairPlan<ID>(_ a: ID, _ first: Rect, _ b: ID, _ second: Rect) -> [(ID,Rect)] {
+    [(a,second), (b,first)]
+}
+
+extension VerifiedLayouts {
+    public mutating func swapped(_ n: Int, _ a: ID, _ newA: Rect, _ b: ID, _ newB: Rect) {
+        guard var entry = entries[n], entry.ids.count == entry.frames.count,
+              let i = entry.ids.firstIndex(of: a), let j = entry.ids.firstIndex(of: b) else { return }
+        entry.ids.swapAt(i,j)
+        entry.frames[i] = newB
+        entry.frames[j] = newA
+        entries[n] = entry
+    }
+}
+
+public enum HideDecision { case leaveHidden, claimBeforeRequest, park }
+public func hideDecision(hidden: Bool?, owned: Bool) -> HideDecision {
+    guard let hidden else { return owned ? .leaveHidden : .park }
+    return hidden ? .leaveHidden : .claimBeforeRequest
+}
+
+extension VerifiedLayouts {
+    public func frame(_ n: Int, for id: ID) -> Rect? {
+        guard let entry = entries[n], let i = entry.ids.firstIndex(of:id),
+              entry.frames.indices.contains(i) else { return nil }
+        return entry.frames[i]
+    }
+}
+
+public struct OverviewState {
+    public init() {}
+    public private(set) var active = false
+    private var opened: Double?
+    private var seen = false
+    private var absent = 0
+    public enum Action { case none, reveal, finish, cancel }
+
+    public mutating func update(_ visible: Bool?, at now: Double, requested: Bool = false) -> Action {
+        if !active {
+            guard requested || visible == true else { return .none }
+            active = true
+            opened = now
+            seen = visible == true
+            absent = 0
+            return .reveal
+        }
+        if visible == true { seen = true; absent = 0; return .none }
+        if visible == false { absent += 1 }
+        if seen && absent >= 2 { active = false; return .finish }
+        if now - (opened ?? now) >= (seen ? 120 : 3) { active = false; return .cancel }
+        return .none
+    }
+}
