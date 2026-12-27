@@ -2,9 +2,18 @@
 
 macOS 13以降のApple Silicon Mac向けタイル型ウィンドウマネージャー。10個のワークスペースをキーボードとマウスで操作できます。
 
-## インストール
+## Homebrew
 
-1. [Releases](https://github.com/nyushi/i3modoki/releases) からZIPをダウンロードして展開します。個人用のApple Development署名版で、未公証です。
+```sh
+brew tap nyushi/tap
+brew install --cask nyushi/tap/i3modoki
+```
+
+公開版はアドホック署名で未公証のため、macOSが起動を制限する場合があります。起動前に他のWMと旧版を終了し、初回はアクセシビリティを許可してください。開発署名版から移行する場合や更新時に再許可が必要になる場合があります。Caskはアプリのみをインストールします。設定ファイルがなければ既定値で起動します。
+
+## ZIPからインストール
+
+1. [Releases](https://github.com/nyushi/i3modoki/releases) からZIPをダウンロードして展開します。
 2. 書き込み可能な固定フォルダにアプリと設定ファイルを置きます。更新時は既存の `i3modoki.json` を残し、アプリだけを差し替えます。
 3. AeroSpaceと旧版を終了し、アプリを開きます。システム設定の「プライバシーとセキュリティ」→「アクセシビリティ」で i3modoki を許可します。
 
