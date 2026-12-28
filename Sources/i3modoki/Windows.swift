@@ -117,6 +117,7 @@ final class Windows {
 
     private var slots = [Window:Rect]()
     private var verified = VerifiedLayouts<Window>()
+    private var adjusted = VerifiedLayouts<Window>()
     var onIdle: (() -> Void)?
     var floatingApps = Set<String>()
     var lastIssue: String?
@@ -172,9 +173,79 @@ final class Windows {
         }
     }
 
+    private struct Terminal {
+        let pid: pid_t
+        let identifier: String?
+    }
+    private var terminals = [Window:Terminal]()
+    private var wakeEnds = 0.0
+    private var awaitingTerminals = Set<Window>()
+
+    func beginWake(until deadline: Double) {
+        wakeEnds = deadline
+        awaitingTerminals = Set(terminals.keys)
+    }
+
+    func retryWakeTerminals() {
+        let pids = Set(awaitingTerminals.compactMap { terminals[$0]?.pid })
+        guard !pids.isEmpty, !arranging, !overviewActive, !displayTransition,
+              NSEvent.pressedMouseButtons == 0 else { return }
+        let before = order
+        scan(quick:true,only:pids)
+        if before != order || visibilityChanged() { apply(recovering:true) }
+    }
+
+    private func reconnectTerminals(pid: pid_t, listed: Set<Window>) {
+        guard ProcessInfo.processInfo.systemUptime < wakeEnds else { return }
+        awaitingTerminals.subtract(listed)
+        let old = order.filter { w in
+            guard awaitingTerminals.contains(w), terminals[w]?.pid == pid else { return false }
+            var role: CFTypeRef?
+            return AXUIElementCopyAttributeValue(w.ax,kAXRoleAttribute as CFString,&role) == .invalidUIElement
+        }
+        guard !old.isEmpty else { return }
+        let new = listed.filter { spaces.owner[$0] == nil &&
+            read($0.ax,kAXSubroleAttribute) as? String == kAXStandardWindowSubrole }
+        let incoming = Array(new)
+        let previous = old.map { w in
+            WakeIdentity(terminals[w]?.identifier,spaces.owner[w].flatMap { verified.frame($0,for:w) } ?? slots[w])
+        }
+        let replacements = incoming.map { WakeIdentity(read($0.ax,kAXIdentifierAttribute) as? String,$0.frame) }
+        for (i,j) in WakeIdentity.matches(old:previous,new:replacements) {
+            let w = old[i], next = incoming[j]
+            guard let n = spaces.owner[w], let index = order.firstIndex(of:w) else { continue }
+            order[index] = next
+            spaces.forget(w)
+            spaces.register(next)
+            spaces.move(next,to:n)
+            verified.replace(w,with:next)
+            adjusted.replace(w,with:next)
+            history.replace(w,with:next)
+            modes[next] = modes.removeValue(forKey:w)
+            baseline[next] = baseline.removeValue(forKey:w)
+            saved[next] = saved.removeValue(forKey:w)
+            slots[next] = slots.removeValue(forKey:w)
+            measuredLimits[next] = measuredLimits.removeValue(forKey:w)
+            missing[w] = nil
+            unsafePairs.remove(w)
+            if lastVisible.remove(w) != nil { lastVisible.insert(next) }
+            awaitingTerminals.remove(w)
+            terminals[w] = nil
+            terminals[next] = Terminal(pid:pid,identifier:read(next.ax,kAXIdentifierAttribute) as? String)
+            Trace.log("wake rebind iTerm old=\(CFHash(w.ax)) new=\(CFHash(next.ax)) ws=\(n)")
+        }
+    }
+
     private func register(_ w: Window, bundle: String?) {
         if spaces.owner[w] == nil {
             order.append(w)
+            if bundle == "com.googlecode.iterm2" {
+                var pid: pid_t = 0
+                if AXUIElementGetPid(w.ax,&pid) == .success {
+                    terminals[w] = Terminal(pid:pid,identifier:read(w.ax,kAXIdentifierAttribute) as? String)
+                }
+            }
+            Trace.log("register app=\(bundle ?? "?") id=\(CFHash(w.ax)) initialWS=\(spaces.current)")
             if let bundle, floatingApps.contains(bundle) { modes[w] = .floating }
         }
         spaces.register(w)
@@ -183,7 +254,12 @@ final class Windows {
     func discoverFocus(_ focus: Window?) {
         guard let w = focus, spaces.owner[w] == nil,
               read(w.ax, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole else { return }
-        register(w,bundle:NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+        let app = NSWorkspace.shared.frontmostApplication
+        if let app, app.bundleIdentifier == "com.googlecode.iterm2",
+           ProcessInfo.processInfo.systemUptime < wakeEnds {
+            scan(quick:true,only:[app.processIdentifier])
+        }
+        register(w,bundle:app?.bundleIdentifier)
     }
 
     func scan(quick: Bool = false, only: Set<pid_t>? = nil) {
@@ -197,6 +273,7 @@ final class Windows {
         for screen in NSScreen.screens where !quick {
             NSLog("display %@ visible=%@", screen.localizedName, NSStringFromRect(screen.visibleFrame))
         }
+        var reported = Set<Window>()
         let apps = only.map { $0.compactMap { NSRunningApplication(processIdentifier:$0) } }
             ?? NSWorkspace.shared.runningApplications
         for app in apps where app.processIdentifier != getpid() {
@@ -205,6 +282,10 @@ final class Windows {
             AXUIElementSetMessagingTimeout(root, 0.3)
             guard let list = read(root, kAXWindowsAttribute) as? [AXUIElement] else { continue }
             let listed = Set(list.map { Window(ax:$0) })
+            reported.formUnion(listed)
+            if app.bundleIdentifier == "com.googlecode.iterm2" {
+                reconnectTerminals(pid:app.processIdentifier,listed:listed)
+            }
             for w in order {
                 var pid: pid_t = 0
                 guard AXUIElementGetPid(w.ax,&pid) == .success, pid == app.processIdentifier else { continue }
@@ -228,6 +309,10 @@ final class Windows {
         }
         // A missing app response alone does not mean a parked window closed.
         order.removeAll { w in
+            // A role query during app restoration can disagree with AXWindows.
+            // Keep the existing assignment until the window disappears from it.
+            if reported.contains(w) { return false }
+            if awaitingTerminals.contains(w), ProcessInfo.processInfo.systemUptime < wakeEnds { return false }
             if let only {
                 var pid: pid_t = 0
                 if AXUIElementGetPid(w.ax,&pid) == .success && !only.contains(pid) { return false }
@@ -237,6 +322,9 @@ final class Windows {
             missing[w] = nil
             measuredLimits[w] = nil
             slots[w] = nil
+            Trace.log("forget invalidAX id=\(CFHash(w.ax)) owner=\(String(describing:spaces.owner[w])) shown=\(spaces.shown)")
+            terminals[w] = nil
+            awaitingTerminals.remove(w)
             spaces.forget(w)
             saved[w] = nil
             modes[w] = nil
@@ -300,11 +388,18 @@ final class Windows {
         let source: Window
         let targets: [Window]
         let layout: HoverTiles
+        let nearEdge: Bool
+        let startX, startY: Int
     }
 
+    private var resizePreview = [Window:Rect]()
+    private var lastResizeRead = -Double.infinity
     private var preview: (window: Window, original: Rect)?
 
     func cancelPreview() {
+        let changed = resizePreview
+        resizePreview.removeAll()
+        for (w,r) in changed where !displayTransition && w.frame != r { w.place(r) }
         guard let old = preview else { return }
         preview = nil
         guard let f = old.window.frame, f != old.original else { return }
@@ -333,8 +428,61 @@ final class Windows {
             $0.1.hit(x:Int(floor(point.x)),y:Int(floor(point.y)))
         }) else { return nil }
         let (source,origin) = tiles.remove(at:i)
+        let x = Int(point.x), y = Int(point.y)
+        let edge = min(x-origin.x,origin.x+origin.width-x,y-origin.y,origin.y+origin.height-y) <= 12
+        lastResizeRead = -Double.infinity
         return Drag(workspace:n,source:source,targets:tiles.map { $0.0 },
-                    layout:HoverTiles(origin:origin,tiles:tiles.map { $0.1 }))
+                    layout:HoverTiles(origin:origin,tiles:tiles.map { $0.1 }),nearEdge:edge,startX:x,startY:y)
+    }
+
+    private func resizeTiles(source: Window, original: Rect, actual: Rect, ending: Bool) {
+        let n = spaces.current
+        let group = order.filter { lastVisible.contains($0) && spaces.owner[$0] == n }
+        let frames = group.compactMap { verified.frame(n,for:$0) }
+        guard let index = group.firstIndex(of:source), frames.count == group.count else {
+            cancelPreview()
+            return
+        }
+        let cells = group.indices.map { slots[group[$0]] ?? frames[$0] }
+        let limits = group.map { measuredLimits[$0] ?? Limit(width:160,height:100) }
+        let targets = resizedTiles(cells,source:index,before:original,after:actual,minimums:limits)
+        let affected = group.indices.filter { $0 == index || cells[$0] != targets[$0] || resizePreview[group[$0]] != nil }
+        if !ending {
+            for i in affected where i != index {
+                let w = group[i]
+                let target = targets[i]
+                guard let f = w.frame, f != target else { continue }
+                resizePreview[w] = frames[i]
+                w.withAnimationSuppressed { ready in
+                    w.writeFrame(target,steps:ready ? target.frameSteps(from:f) : target.placement(from:f))
+                }
+            }
+            return
+        }
+        resizePreview.removeAll()
+        arranging = true
+        let plan = affected.map { (group[$0],targets[$0]) }
+        placeTiles(plan) { _ in
+            defer { self.arranging = false; self.onIdle?() }
+            guard !self.displayTransition, !self.overviewActive, self.spaces.current == n else { return }
+            var settled = frames
+            var valid = true
+            for i in affected {
+                guard let f = group[i].frame, targets[i].filled(by:f) || targets[i].fitsGrid(f) else {
+                    valid = false
+                    break
+                }
+                settled[i] = f
+            }
+            if valid, self.verified.recordResize(n,ids:group,frames:settled) {
+                for i in affected { self.slots[group[i]] = targets[i] }
+                self.adjusted.copyGeometry(n,from:self.verified,frames:targets)
+                Trace.log("resize ws=\(n) changed=\(affected.count) slots=\(targets)")
+            } else {
+                for i in affected where group[i].frame != frames[i] { group[i].place(frames[i]) }
+                Trace.log("resize rollback ws=\(n)")
+            }
+        }
     }
 
     func updateDrag(_ drag: Drag, at point: CGPoint, ending: Bool = false) {
@@ -347,6 +495,31 @@ final class Windows {
         let x = Int(floor(point.x)), y = Int(floor(point.y))
         let index = drag.layout.candidate(x:x,y:y)
         let target = index.map { drag.targets[$0] }
+        // macOS resize handles extend a few points across a shared edge.
+        // Resolve the actual source after the first resize event.
+        if preview == nil && (drag.nearEdge || ending || !resizePreview.isEmpty) {
+            let now = ProcessInfo.processInfo.systemUptime
+            if !ending && now - lastResizeRead < 1.0/30.0 { return }
+            lastResizeRead = now
+            let windows = [w] + drag.targets
+            let originals = [r] + drag.layout.tiles
+            for i in windows.indices where i == 0 || drag.nearEdge {
+                let candidate = windows[i]
+                if resizePreview[candidate] != nil { continue }
+                let original = originals[i]
+                if i != 0 &&
+                    !Rect(original.x-12,original.y-12,original.width+24,original.height+24).hit(x:drag.startX,y:drag.startY) { continue }
+                guard let actual = candidate.frame,
+                      actual.width != original.width || actual.height != original.height,
+                      eligible(candidate,tiledOnly:true) else { continue }
+                resizeTiles(source:candidate,original:original,actual:actual,ending:ending)
+                return
+            }
+            if !resizePreview.isEmpty {
+                cancelPreview()
+                return
+            }
+        }
         // No AX traffic on repeated mouse events inside the same tile.
         if !ending && target == preview?.window { return }
         if target != preview?.window { cancelPreview() }
@@ -543,7 +716,57 @@ final class Windows {
         }
     }
 
+    private var concealChecks = [DispatchWorkItem]()
+
+    func cancelConcealChecks() {
+        concealChecks.forEach { $0.cancel() }
+        concealChecks.removeAll()
+    }
+
+    private func verifyConcealment(_ outgoing: [Window], corner: ParkingCorner) {
+        guard !outgoing.isEmpty else { return }
+        for (index,delay) in [0.12,0.48,1.0].enumerated() {
+            let check = DispatchWorkItem { [weak self] in
+                guard let self, !self.displayTransition, !self.overviewActive,
+                      AXIsProcessTrusted() else { return }
+                var retried = Set<pid_t>()
+                for w in outgoing {
+                    var pid: pid_t = 0
+                    guard AXUIElementGetPid(w.ax,&pid) == .success,
+                          let app = NSRunningApplication(processIdentifier:pid),
+                          !app.isTerminated, !app.isHidden, !retried.contains(pid) else { continue }
+                    let owned = self.hiddenByUs[pid]?.isTerminated == false && !self.revealing.contains(pid)
+                    let canHide = owned && index == 0 && !self.order.contains { other in
+                        var otherPID: pid_t = 0
+                        return AXUIElementGetPid(other.ax,&otherPID) == .success && otherPID == pid &&
+                            (self.spaces.visible(self.spaces.owner[other]) || self.modes[other]?.showsEverywhere == true)
+                    }
+                    let action = concealRepair(owner:self.spaces.owner[w],shown:self.spaces.shown,
+                        global:self.modes[w]?.showsEverywhere == true,hidden:app.isHidden,
+                        ownedApp:owned,allOffscreen:canHide,firstCheck:index == 0)
+                    let bundle = app.bundleIdentifier ?? "?"
+                    switch action {
+                    case .none: continue
+                    case .hideApp:
+                        retried.insert(pid)
+                        let requested = app.hide()
+                        Trace.log("conceal retry app=\(bundle) ws=\(self.spaces.current) requested=\(requested)")
+                    case .parkWindow:
+                        guard let p = w.position, !corner.contains(x:Int(p.x),y:Int(p.y)),
+                              w.available, w.canMove else { continue }
+                        if self.saved[w] == nil { self.saved[w] = p }
+                        let result = w.write(kAXPositionAttribute,.cgPoint,CGPoint(x:corner.x,y:corner.y))
+                        Trace.log("conceal park app=\(bundle) id=\(CFHash(w.ax)) owner=\(String(describing:self.spaces.owner[w])) shown=\(self.spaces.shown) pass=\(index) result=\(result.rawValue)")
+                    }
+                }
+            }
+            concealChecks.append(check)
+            DispatchQueue.main.asyncAfter(deadline:.now()+delay,execute:check)
+        }
+    }
+
     func restoreAll() {
+        cancelConcealChecks()
         cancelPreview()
         for w in Array(saved.keys) { restore(w) }
         for pid in Array(hiddenByUs.keys) { _ = reveal(pid) }
@@ -579,6 +802,7 @@ final class Windows {
             case .claimBeforeRequest:
                 hiddenByUs[pid] = app
                 let result = setHidden(pid, true)
+                Trace.log("conceal app=\(app.bundleIdentifier ?? "?") shown=\(spaces.shown) result=\(result.rawValue)")
                 if result == .attributeUnsupported || result == .notImplemented {
                     hiddenByUs[pid] = nil
                 } else {
@@ -635,7 +859,7 @@ final class Windows {
     // Correct only known windows. Do not scan, change WS ownership or learn
     // minimum sizes from the intermediate frames macOS reports on wake.
     func repairWakeFrames() {
-        guard !arranging, !overviewActive, preview == nil, AXIsProcessTrusted(),
+        guard !arranging, !overviewActive, preview == nil, resizePreview.isEmpty, AXIsProcessTrusted(),
               NSEvent.pressedMouseButtons == 0 else { return }
         let screens = screensInOrder
         guard let top = screens.first?.frame.maxY, screens.count == spaces.shown.count,
@@ -688,9 +912,9 @@ final class Windows {
         }
         guard let corner = ParkingCorner(bounds) else { return }
         let target = CGPoint(x: corner.x, y: corner.y)
-        var parked = [Window]()
         var movedFloats = [Window:Rect]()
         switchGlobals = visibleGlobals()
+        cancelConcealChecks()
         let visibility = updateVisibility()
         if !visibility.returning.isEmpty { raisePrepared(switchGlobals,reason:"reveal") }
         var visible = [Window]()
@@ -737,7 +961,10 @@ final class Windows {
             }
             if !active, saved[w] != nil, let p = w.position,
                corner.contains(x: Int(p.x), y: Int(p.y)) { continue }
-            guard w.available, mode.isFloating || w.canTile else { restore(w); continue }
+            guard w.available, mode.isFloating || (active ? w.canTile : w.canMove) else {
+                if active { restore(w) }
+                continue
+            }
             if baseline[w] == nil && saved[w] == nil { baseline[w] = w.frame }
             if active {
                 if let p = saved[w], let n = spaces.owner[w], let i = spaces.shown.firstIndex(of:n),
@@ -752,18 +979,15 @@ final class Windows {
             } else if let p = w.position {
                 if saved[w] == nil { saved[w] = p }
                 w.write(kAXPositionAttribute, .cgPoint, target)
-                parked.append(w)
             }
         }
-        if !parked.isEmpty {
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(350)) { [parked] in
-                for w in parked where self.saved[w] != nil {
-                    guard let p = w.position else { continue }
-                    NSLog("park window=%lu target=%@ actual=%@", CFHash(w.ax),
-                          NSStringFromPoint(target), NSStringFromPoint(p))
-                }
+        if switching && !visible.contains(where: { spaces.owner[$0] == spaces.current }) {
+            for w in order {
+                let mode = modes[w,default:.tiled]
+                Trace.log("empty check ws=\(spaces.current) id=\(CFHash(w.ax)) owner=\(String(describing:spaces.owner[w])) global=\(mode.showsEverywhere) floating=\(mode.isFloating) hiddenGroup=\(visibility.skip.contains(w)) parked=\(saved[w] != nil)")
             }
         }
+        verifyConcealment(outgoing,corner:corner)
         Trace.log("layout ws=\(spaces.current) shown=\(spaces.shown) areas=\(areas) switching=\(switching)")
         let before = Dictionary(uniqueKeysWithValues: visible.compactMap { w in
             w.frame.map { (w, $0) }
@@ -778,7 +1002,9 @@ final class Windows {
             let group = visible.filter { spaces.owner[$0] == n }
             if group.isEmpty { continue }
             if (switching || shown.count > 1) && verified.matches(n,[areas[i]],group,group.compactMap { before[$0] }) { continue }
-            if recovering, let frames = verified.restored(n,[areas[i]],group) {
+            if let frames = adjusted.restored(n,[areas[i]],group) {
+                for (w,r) in zip(group,frames) { prior[w] = r }
+            } else if recovering, let frames = verified.restored(n,[areas[i]],group) {
                 for (w,r) in zip(group,frames) { prior[w] = r }
                 Trace.log("display restore ws=\(n) count=\(frames.count)")
             }
@@ -794,7 +1020,7 @@ final class Windows {
                 for (i,n) in shown.enumerated() {
                     let group = visible.filter { self.spaces.owner[$0] == n }
                     // A late app resize must not replace a verified target during wake.
-                    let frames = group.compactMap { prior[$0] ?? $0.frame }
+                    let frames = group.compactMap { recovering ? (prior[$0] ?? $0.frame) : $0.frame }
                     if frames.count == group.count {
                         self.verified.record(n,[areas[i]],group,frames)
                         self.unsafePairs.subtract(group)
@@ -967,6 +1193,12 @@ extension Window {
         var pid: pid_t = 0
         guard AXUIElementGetPid(ax, &pid) == .success else { return true }
         return NSRunningApplication(processIdentifier: pid)?.isHidden != false
+    }
+
+    var canMove: Bool {
+        var writable = DarwinBoolean(false)
+        return AXUIElementIsAttributeSettable(ax,kAXPositionAttribute as CFString,&writable) == .success &&
+            writable.boolValue
     }
 
     var canTile: Bool {
@@ -1146,6 +1378,7 @@ extension Windows {
                     Trace.log("late id=\(CFHash(a.ax)) actual=\(String(describing:a.frame)) id=\(CFHash(b.ax)) actual=\(String(describing:b.frame))")
                 }
                 self.verified.swapped(self.spaces.current,a,newA,b,newB)
+                self.adjusted.swapped(self.spaces.current,a,slotB,b,slotA)
                 NSLog("swap verified first=%@ second=%@", String(describing:newA), String(describing:newB))
                 finish()
                 return

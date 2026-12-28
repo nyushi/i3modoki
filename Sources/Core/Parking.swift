@@ -15,3 +15,13 @@ public struct ParkingCorner {
         (x >= self.x - 39 && y >= self.y) || (x >= self.x && y >= self.y - 51)
     }
 }
+
+// Re-evaluate ownership on every delayed check, never from a stale switch.
+public enum ConcealRepair: Equatable { case none, hideApp, parkWindow }
+
+public func concealRepair(owner: Int?, shown: [Int], global: Bool, hidden: Bool,
+                          ownedApp: Bool, allOffscreen: Bool, firstCheck: Bool) -> ConcealRepair {
+    guard let owner, !shown.contains(owner), !global, !hidden else { return .none }
+    if ownedApp && allOffscreen && firstCheck { return .hideApp }
+    return .parkWindow
+}

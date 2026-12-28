@@ -59,3 +59,9 @@ public struct WindowMode: Equatable {
         showsEverywhere || owner == current
     }
 }
+
+extension FocusHistory {
+    public mutating func replace(_ old: ID, with new: ID) {
+        for n in Array(recent.keys) where recent[n] == old { recent[n] = new }
+    }
+}

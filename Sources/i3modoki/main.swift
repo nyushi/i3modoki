@@ -187,6 +187,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
     }
 
     private func suspend() {
+        windows.cancelConcealChecks()
         windows.cancelStackChecks()
         windows.cancelPreview()
         active = false
@@ -305,6 +306,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
         windows.discoverFocus(focus)
         events.beforeSwitch()
         guard windows.spaces.owner[focus] == windows.spaces.current else { return }
+        Trace.log("assign id=\(CFHash(focus.ax)) from=\(windows.spaces.current) to=\(n)")
         windows.spaces.move(focus,to:n)
         windows.apply()
         windows.returnFocus()

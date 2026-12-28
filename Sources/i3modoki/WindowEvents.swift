@@ -116,6 +116,7 @@ final class WindowEvents {
                     self.cancelWakeChecks()
                     let now = ProcessInfo.processInfo.systemUptime
                     self.wakeUntil = now + 9
+                    self.wm.beginWake(until:self.wakeUntil)
                     self.earlyRepair = nil
                     self.recovery.change(at:now,wake:true)
                     self.checkDisplays()
@@ -152,10 +153,11 @@ final class WindowEvents {
         cancelWakeChecks()
         // Re-read the current verified layout so a subsequent swap or WS
         // switch is never undone by a delayed pre-sleep snapshot.
-        for delay in [0.65,1.75,3.5] {
+        for delay in [0.65,1.75,3.5,9.1] {
             let check = DispatchWorkItem { [weak self] in
                 guard let self, !self.recovering else { return }
-                self.wm.repairWakeFrames()
+                self.wm.retryWakeTerminals()
+                if delay < 9 { self.wm.repairWakeFrames() }
             }
             wakeChecks.append(check)
             DispatchQueue.main.asyncAfter(deadline:.now()+delay,execute:check)

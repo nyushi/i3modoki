@@ -134,3 +134,59 @@ extension VerifiedLayouts {
         }
     }
 }
+
+// Only match windows from one process and one wake interval. Never use
+// enumeration order to distinguish multiple terminal sessions.
+public struct WakeIdentity {
+    let identifier: String?
+    let frame: Rect?
+    public init(_ identifier: String?, _ frame: Rect?) {
+        self.identifier = identifier?.isEmpty == false ? identifier : nil
+        self.frame = frame
+    }
+
+    public static func matches(old: [Self], new: [Self]) -> [(Int,Int)] {
+        var result = [(Int,Int)]()
+        for i in old.indices {
+            let a = old[i]
+            if let key = a.identifier, old.filter({ $0.identifier == key }).count == 1 {
+                let hits = new.indices.filter { new[$0].identifier == key }
+                if hits.count == 1 { result.append((i,hits[0])) }
+            }
+        }
+        for i in old.indices where !result.contains(where: { $0.0 == i }) {
+            let a = old[i]
+            guard let frame = a.frame, old.filter({ $0.frame == frame }).count == 1 else { continue }
+            let hits = new.indices.filter { new[$0].frame == frame }
+            guard hits.count == 1, let j = hits.first, !result.contains(where: { $0.1 == j }),
+                  a.identifier == nil || new[j].identifier == nil || a.identifier == new[j].identifier else { continue }
+            result.append((i,j))
+        }
+        if result.isEmpty, old.count == 1, new.count == 1,
+           old[0].identifier == nil || new[0].identifier == nil {
+            return [(0,0)]
+        }
+        return result
+    }
+}
+
+extension VerifiedLayouts {
+    public mutating func replace(_ old: ID, with new: ID) {
+        for n in Array(entries.keys) {
+            if let i = entries[n]?.ids.firstIndex(of:old) { entries[n]?.ids[i] = new }
+        }
+    }
+
+    public mutating func recordResize(_ n: Int, ids: [ID], frames: [Rect]) -> Bool {
+        guard let entry = entries[n], entry.ids == ids, ids.count == frames.count else { return false }
+        record(n,entry.screens,ids,frames)
+        return true
+    }
+}
+
+extension VerifiedLayouts {
+    public mutating func copyGeometry(_ n: Int, from other: Self, frames: [Rect]) {
+        guard let entry = other.entries[n], entry.ids.count == frames.count else { return }
+        record(n,entry.screens,entry.ids,frames)
+    }
+}
