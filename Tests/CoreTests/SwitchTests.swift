@@ -106,3 +106,45 @@ extension SwitchTests {
         XCTAssertNil(cache.frame(2,for:1))
     }
 }
+
+extension SwitchTests {
+    func testWakeIgnoresTransientDisconnectAndGeometry() {
+        var recovery = DisplayRecovery<[Int]>()
+        recovery.sleep()
+        recovery.change(at:0)
+        XCTAssertFalse(recovery.ready([1],at:6,missingDisplay:false))
+        recovery.change(at:7,wake:true)
+        XCTAssertFalse(recovery.ready([1],at:7,missingDisplay:true))
+        XCTAssertFalse(recovery.ready([1],at:9,missingDisplay:true))
+        XCTAssertFalse(recovery.ready([1,2],at:9.1,missingDisplay:false))
+        XCTAssertFalse(recovery.ready(nil,at:10,missingDisplay:false))
+        XCTAssertFalse(recovery.ready([1,2],at:10.1,missingDisplay:false))
+        XCTAssertTrue(recovery.ready([1,2],at:11.5,missingDisplay:false))
+        XCTAssertFalse(recovery.ready([1,2],at:12,missingDisplay:false))
+    }
+
+    func testWakeWithoutExternalDisplayEventuallySettles() {
+        var recovery = DisplayRecovery<Int>()
+        recovery.change(at:0,wake:true)
+        XCTAssertFalse(recovery.ready(1,at:0,missingDisplay:true))
+        recovery.change(at:2)
+        XCTAssertFalse(recovery.ready(1,at:2,missingDisplay:true))
+        XCTAssertFalse(recovery.ready(1,at:4,missingDisplay:true))
+        XCTAssertTrue(recovery.ready(1,at:5,missingDisplay:true))
+        recovery.change(at:6)
+        XCTAssertFalse(recovery.ready(2,at:6,missingDisplay:false))
+        XCTAssertTrue(recovery.ready(2,at:6.5,missingDisplay:false))
+    }
+
+    func testWakeRestoresOnlySameGroupAndScreen() {
+        var cache = VerifiedLayouts<Int>()
+        let area = Rect(0,0,1800,1000)
+        let frames = area.tiles(2)
+        cache.record(1,[area],[1,2],frames)
+        cache.swapped(1,1,frames[1],2,frames[0])
+        XCTAssertEqual(cache.restored(1,[area],[2,1]),frames)
+        XCTAssertNil(cache.restored(1,[area],[1,2]))
+        XCTAssertNil(cache.restored(1,[area],[2]))
+        XCTAssertNil(cache.restored(1,[Rect(0,0,900,1800)],[2,1]))
+    }
+}

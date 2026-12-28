@@ -85,7 +85,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
 
     private func idle() {
         updateTitle()
-        guard active else { return }
+        guard active, !events.recovering else { return }
         events.requestRaise()
         if let n = pending.take() { selectWorkspace(n) }
         else if let key = pendingDirection {
@@ -276,7 +276,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
     @objc func quit() { restoreOnExit = false; NSApp.terminate(nil) }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        !restoring && !windows.arranging && (!windows.overviewActive || menuItem.action == #selector(quit))
+        !restoring && !windows.arranging &&
+            ((!events.recovering && !windows.overviewActive) || menuItem.action == #selector(quit))
     }
 
     private func selectWorkspace(_ n: Int) {
@@ -311,6 +312,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
         guard active else { return }
         guard AXIsProcessTrusted() else { updateTitle(); return }
         guard !windows.overviewActive, let command = commands[id] else { return }
+        if events.recovering {
+            _ = pending.take()
+            pendingDirection = id
+            return
+        }
         windows.cancelPreview()
         windows.syncFocus()
         Trace.log("command=\(command) ws=\(windows.spaces.current) busy=\(windows.arranging)")

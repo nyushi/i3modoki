@@ -1,4 +1,5 @@
 import AppKit
+import Core
 import ApplicationServices
 
 // All observer callbacks and the window registry live on the main run loop.
@@ -8,6 +9,12 @@ final class WindowEvents {
     private var observers = [pid_t:AXObserver]()
     private var tokens = [NSObjectProtocol]()
     private var dirty = Set<pid_t>()
+    private struct Screen: Equatable {
+        let id: UInt32
+        let frame, visible: CGRect
+    }
+    private var recovery = DisplayRecovery<[Screen]>()
+    var recovering: Bool { recovery.pending }
     private var displayWork: DispatchWorkItem?
     private var mouseMonitor: Any?
     private var drag: Windows.Drag?
@@ -18,12 +25,13 @@ final class WindowEvents {
 
     // Coalesce activation and focus events. Ignore echoes from AXRaise.
     func requestRaise() {
-        guard fixture == nil, !wm.overviewActive, !raisePending, wm.hasGlobalFloats,
+        guard !recovering, fixture == nil, !wm.overviewActive, !raisePending, wm.hasGlobalFloats,
               ProcessInfo.processInfo.systemUptime - lastRaise > 0.035 else { return }
         raisePending = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.raisePending = false
+            guard !self.recovering else { return }
             self.lastRaise = ProcessInfo.processInfo.systemUptime
             self.wm.raiseGlobalFloats()
             self.retry?.cancel()
@@ -51,7 +59,7 @@ final class WindowEvents {
         if let fixture { attach(fixture); return }
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching:[.leftMouseDown,.leftMouseDragged,.leftMouseUp]) { [weak self] event in
             guard let self else { return }
-            guard !self.wm.overviewActive else { self.drag = nil; return }
+            guard !self.recovering, !self.wm.overviewActive else { self.drag = nil; return }
             switch event.type {
             case .leftMouseDown:
                 self.dragged = false
@@ -72,11 +80,12 @@ final class WindowEvents {
             }
         }
         stackAudit = Timer.scheduledTimer(withTimeInterval:0.5,repeats:true) { [weak self] _ in
-            self?.wm.checkGlobalStack()
+            guard let self, !self.recovering else { return }
+            self.wm.checkGlobalStack()
         }
         // Some apps omit AX destroy notifications. Check only managed apps.
         audit = Timer.scheduledTimer(withTimeInterval:1.5,repeats:true) { [weak self] _ in
-            guard let self, !self.wm.arranging, !self.wm.overviewActive, self.pending == nil else { return }
+            guard let self, !self.recovering, !self.wm.arranging, !self.wm.overviewActive, self.pending == nil else { return }
             for w in self.wm.order where self.wm.spaces.visible(self.wm.spaces.owner[w]) {
                 var pid: pid_t = 0
                 if AXUIElementGetPid(w.ax,&pid) == .success { self.schedule(pid) }
@@ -85,6 +94,25 @@ final class WindowEvents {
         NotificationCenter.default.addObserver(self,selector:#selector(displayChanged),
             name:NSApplication.didChangeScreenParametersNotification,object:nil)
         let nc = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                     NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            tokens.append(nc.addObserver(forName:name,object:nil,queue:.main) { [weak self] note in
+                guard let self else { return }
+                Trace.log("display event=\(note.name.rawValue) shown=\(self.wm.spaces.shown)")
+                if note.name == NSWorkspace.willSleepNotification || note.name == NSWorkspace.screensDidSleepNotification {
+                    self.displayWork?.cancel()
+                    self.wm.displayTransition = true
+                    self.recovery.sleep()
+                    self.drag = nil
+                    self.dragged = false
+                    self.wm.cancelPreview()
+                } else {
+                    self.wm.displayTransition = true
+                    self.recovery.change(at:ProcessInfo.processInfo.systemUptime,wake:true)
+                    self.checkDisplays()
+                }
+            })
+        }
         for name in [NSWorkspace.didLaunchApplicationNotification,
                      NSWorkspace.didActivateApplicationNotification,
                      NSWorkspace.didHideApplicationNotification,
@@ -107,15 +135,36 @@ final class WindowEvents {
     }
 
     @objc private func displayChanged() {
+        wm.displayTransition = true
+        recovery.change(at:ProcessInfo.processInfo.systemUptime)
+        checkDisplays()
+    }
+
+    private func checkDisplays() {
         displayWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            if self.wm.arranging || self.wm.overviewActive { self.displayChanged(); return }
-            self.wm.scan(quick:true)
-            self.wm.apply()
+        guard !recovery.sleeping else { return }
+        let screens = NSScreen.screens
+        let snapshot = screens.compactMap { screen -> Screen? in
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                  !screen.visibleFrame.isEmpty else { return nil }
+            return Screen(id:id.uint32Value,frame:screen.frame,visible:screen.visibleFrame)
         }
+        let valid = !snapshot.isEmpty && snapshot.count == screens.count &&
+            Set(snapshot.map { $0.id }).count == screens.count
+        if !wm.arranging, !wm.overviewActive,
+           recovery.ready(valid ? snapshot : nil, at:ProcessInfo.processInfo.systemUptime,
+                          missingDisplay:screens.count < wm.spaces.displays.count) {
+            Trace.log("display stable ids=\(snapshot.map { $0.id }) shown=\(wm.spaces.shown)")
+            wm.displayTransition = false
+            dirty.removeAll()
+            wm.scan(quick:true)
+            wm.apply(recovering:true)
+            if !wm.arranging { wm.onIdle?() }
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in self?.checkDisplays() }
         displayWork = work
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.45,execute:work)
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.25,execute:work)
     }
 
     private func attach(_ pid: pid_t) {
@@ -157,7 +206,7 @@ final class WindowEvents {
     private func schedule(_ pid: pid_t) {
         guard fixture == nil || fixture == pid else { return }
         dirty.insert(pid)
-        if pending != nil { return }
+        if recovering || pending != nil { return }
         let work = DispatchWorkItem { [weak self] in self?.flush() }
         pending = work
         DispatchQueue.main.asyncAfter(deadline:.now()+0.08,execute:work)
@@ -165,7 +214,7 @@ final class WindowEvents {
 
     private func flush() {
         pending = nil
-        guard let first = dirty.first else { return }
+        guard !recovering, let first = dirty.first else { return }
         if wm.arranging || wm.overviewActive || (dragged && NSEvent.pressedMouseButtons != 0) { schedule(first); return }
         let pids = dirty
         dirty.removeAll()
@@ -187,6 +236,7 @@ final class WindowEvents {
     }
 
     deinit {
+        wm.displayTransition = false
         if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
         retry?.cancel()
         stackAudit?.invalidate()

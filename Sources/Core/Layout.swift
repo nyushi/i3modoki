@@ -129,6 +129,19 @@ extension Rect {
 extension Rect {
     // Try an existing larger tile before shrinking every other tile in a column.
     public func assignedTiles(_ limits: [Limit]) -> [Rect]? {
+        // Keep the split axis predictable even with unequal window minimums.
+        if limits.count == 2 {
+            let a = limits[0], b = limits[1]
+            if width >= height, max(a.height,b.height) <= height,
+               let widths = split(width,[a.width,b.width]) {
+                return [Rect(x,y,widths[0],height),Rect(x+widths[0],y,widths[1],height)]
+            }
+            if width < height, max(a.width,b.width) <= width,
+               let heights = split(height,[a.height,b.height]) {
+                return [Rect(x,y,width,heights[0]),Rect(x,y+heights[0],width,heights[1])]
+            }
+            return layout(limits)
+        }
         // Prefer a grid in which every pair can trade places without reflow.
         if let w = limits.map(\.width).max(), let h = limits.map(\.height).max(),
            let interchangeable = layout(Array(repeating:Limit(width:w,height:h),count:limits.count)) {

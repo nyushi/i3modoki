@@ -589,6 +589,7 @@ final class Windows {
     }
 
     private var baseline = [Window:Rect]()
+    var displayTransition = false
     private(set) var arranging = false
     private var unsafePairs = Set<Window>()
 
@@ -627,9 +628,9 @@ final class Windows {
         returnFocus()
     }
 
-    func apply(switching: Bool = false, rollback: Spaces<Window>? = nil, centerFloat: Window? = nil) {
+    func apply(switching: Bool = false, rollback: Spaces<Window>? = nil, centerFloat: Window? = nil, recovering: Bool = false) {
         cancelPreview()
-        guard AXIsProcessTrusted(), let main = NSScreen.screens.first else {
+        guard !displayTransition, AXIsProcessTrusted(), let main = NSScreen.screens.first else {
             if let rollback { spaces = rollback }
             return
         }
@@ -731,11 +732,16 @@ final class Windows {
         Trace.log("visible ids=\(visible.map { CFHash($0.ax) })")
         lastVisible = Set(visible)
         let shown = spaces.shown
+        var prior = [Window:Rect]()
         var batches = [(Rect,[Window])]()
         for (i,n) in shown.enumerated() {
             let group = visible.filter { spaces.owner[$0] == n }
             if group.isEmpty { continue }
             if (switching || shown.count > 1) && verified.matches(n,[areas[i]],group,group.compactMap { before[$0] }) { continue }
+            if recovering, let frames = verified.restored(n,[areas[i]],group) {
+                for (w,r) in zip(group,frames) { prior[w] = r }
+                Trace.log("display restore ws=\(n) count=\(frames.count)")
+            }
             batches.append((areas[i],group))
         }
         guard !batches.isEmpty else { return }
@@ -743,6 +749,7 @@ final class Windows {
         let finish: (Bool) -> Void = { success in
             self.arranging = false
             defer { self.onIdle?() }
+            guard !self.displayTransition else { return }
             if success {
                 for (i,n) in shown.enumerated() {
                     let group = visible.filter { self.spaces.owner[$0] == n }
@@ -764,8 +771,8 @@ final class Windows {
             NSLog("layout failed; restoring previous frames")
             for w in visible where w.frame != before[w] { w.place(before[w]!) }
         }
-        arrange(batches, limits: measuredLimits, attempt: 1) { success in
-            if success { finish(true); return }
+        arrange(batches, limits: measuredLimits, prior: prior, attempt: 1) { success in
+            if success || self.displayTransition { finish(success); return }
             var fallback = [(Window,Rect)]()
             for (area,group) in batches {
                 guard let slots = area.pack(group.map { before[$0]! }) else {
@@ -855,9 +862,14 @@ final class Windows {
     }
 
     private func arrange(_ batches: [(Rect,[Window])], limits: [Window:Limit],
-                         attempt: Int, done: @escaping (Bool) -> Void) {
+                         prior: [Window:Rect] = [:], attempt: Int, done: @escaping (Bool) -> Void) {
         var plan = [(Window,Rect)]()
         for (area,group) in batches {
+            let restored = group.compactMap { prior[$0] }
+            if restored.count == group.count {
+                plan.append(contentsOf:zip(group,restored))
+                continue
+            }
             guard let cells = area.assignedTiles(group.map { limits[$0] ?? Limit() }) else {
                 NSLog("layout infeasible area=%@ count=%d", String(describing: area), group.count)
                 done(false)
@@ -866,6 +878,7 @@ final class Windows {
             plan.append(contentsOf: zip(group,cells))
         }
         placeTiles(plan) { plan in
+            guard !self.displayTransition else { done(false); return }
             var measured = [Window:Limit]()
             var retry = false
             var corrected = false

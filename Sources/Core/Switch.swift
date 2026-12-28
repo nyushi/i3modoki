@@ -78,3 +78,48 @@ public struct OverviewState {
         return .none
     }
 }
+
+extension VerifiedLayouts {
+    public func restored(_ n: Int, _ screens: [Rect], _ ids: [ID]) -> [Rect]? {
+        guard let entry = entries[n], entry.screens == screens,
+              entry.ids == ids, entry.frames.count == ids.count else { return nil }
+        return entry.frames
+    }
+}
+
+// Use monotonic time. A temporarily incomplete monitor set is common on wake.
+public struct DisplayRecovery<Snapshot: Equatable> {
+    private var previous: Snapshot?
+    private var stableSince = 0.0
+    private var deadline = 0.0
+    public private(set) var sleeping = false
+    public private(set) var pending = false
+    public init() {}
+    public mutating func sleep() {
+        sleeping = true
+        pending = true
+        previous = nil
+    }
+    public mutating func change(at now: Double, wake: Bool = false) {
+        if wake {
+            sleeping = false
+            deadline = now + 5
+        }
+        pending = true
+        previous = nil
+    }
+    public mutating func ready(_ snapshot: Snapshot?, at now: Double, missingDisplay: Bool) -> Bool {
+        guard pending, !sleeping else { return false }
+        guard let snapshot else { previous = nil; return false }
+        if previous != snapshot {
+            previous = snapshot
+            stableSince = now
+            return false
+        }
+        guard now - stableSince >= (now < deadline ? 1.2 : 0.45),
+              !missingDisplay || now >= deadline else { return false }
+        pending = false
+        deadline = 0
+        return true
+    }
+}

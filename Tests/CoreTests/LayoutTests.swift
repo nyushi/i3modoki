@@ -113,3 +113,14 @@ extension LayoutTests {
         XCTAssertEqual(area.centeredFloat(actual:Rect(128,137,740,1446)),Rect(910,137,740,1446))
     }
 }
+
+extension LayoutTests {
+    func testPairPreservesAxisWithUnequalMinimums() {
+        XCTAssertEqual(wide.assignedTiles([Limit(width:1100),Limit()]),
+                       [Rect(0,0,1100,1080),Rect(1100,0,820,1080)])
+        XCTAssertEqual(tall.assignedTiles([Limit(),Limit(height:1100)]),
+                       [Rect(-1080,-500,1080,820),Rect(-1080,320,1080,1100)])
+        XCTAssertEqual(wide.assignedTiles([Limit(width:1500),Limit()])?.first?.width,1920)
+        XCTAssertNil(wide.assignedTiles([Limit(width:2000),Limit()]))
+    }
+}
