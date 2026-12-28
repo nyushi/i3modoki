@@ -12,12 +12,17 @@ final class DisplayTests: XCTestCase {
         XCTAssertEqual(s.current,1)
         XCTAssertEqual(s.owner[100],1)
         s.select(2)
-        XCTAssertEqual(s.shown,[9,2])
-        s.select(9)
-        XCTAssertEqual(s.shown,[9,2])
+        XCTAssertEqual(s.shown,[2,1])
         XCTAssertEqual(s.focusedIndex,0)
+        s.select(3)
+        XCTAssertEqual(s.shown,[3,1])
         s.select(1)
-        XCTAssertEqual(s.shown,[1,2])
+        XCTAssertEqual(s.shown,[3,1])
+        XCTAssertEqual(s.focusedIndex,1)
+        s.select(9)
+        XCTAssertEqual(s.shown,[9,1])
+        XCTAssertEqual(s.focusedIndex,0)
+        XCTAssertEqual(s.owner[100],1)
     }
 
     func testCycleThreeDisplaysAndHotplug() {
@@ -110,5 +115,42 @@ extension DisplayTests {
         q.request(0)
         XCTAssertEqual(q.take(),0)
         XCTAssertNil(q.take())
+    }
+}
+
+extension DisplayTests {
+    func testBorrowedWorkspaceReturnsToReconnectedDisplay() {
+        var s = Spaces<Int>()
+        s.connect([10,20])
+        s.cycleDisplay()
+        s.select(2)
+        s.select(1)
+        s.connect([10])
+        XCTAssertEqual(s.shown,[1])
+        s.connect([10,20])
+        XCTAssertEqual(s.shown,[2,1])
+        XCTAssertEqual(s.focusedIndex,1)
+        s.connect([10])
+        s.select(0)
+        s.connect([10,20])
+        XCTAssertEqual(s.shown,[0,1])
+    }
+
+    func testThreeDisplaysOnlySwapTwoHomes() {
+        var s = Spaces<Int>()
+        s.connect([10,20,30])
+        s.cycleDisplay()
+        s.cycleDisplay()
+        XCTAssertEqual(s.shown,[9,8,1])
+        s.select(0)
+        XCTAssertEqual(s.shown,[0,8,1])
+        s.select(8)
+        s.select(2)
+        XCTAssertEqual(s.shown,[2,8,1])
+        s.select(1)
+        s.cycleDisplay()
+        XCTAssertEqual(s.shown,[1,8,2])
+        s.select(9)
+        XCTAssertEqual(s.shown,[9,8,2])
     }
 }

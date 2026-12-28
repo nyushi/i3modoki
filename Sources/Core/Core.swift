@@ -28,6 +28,9 @@ public struct Spaces<ID: Hashable> {
     public private(set) var current = 1
     public private(set) var displays: [UInt32] = []
     public private(set) var shown = [1]
+    // Unassigned workspaces open on the primary display. Only an explicit
+    // swap or allocation of a new display changes a workspace's home.
+    private var home = [Int:UInt32]()
     private var remembered = [UInt32:Int]()
     public func visible(_ n: Int?) -> Bool { n.map(shown.contains) ?? false }
     public var focusedIndex: Int { shown.firstIndex(of:current) ?? 0 }
@@ -37,14 +40,37 @@ public struct Spaces<ID: Hashable> {
     public mutating func connect(_ ids: [UInt32]) {
         guard !ids.isEmpty, ids.count <= workspaceNumbers.count, Set(ids).count == ids.count, ids != displays else { return }
         let live = Dictionary(uniqueKeysWithValues:zip(displays,shown))
-        remembered.merge(live) { _,latest in latest }
-        var next = ids.map { live[$0] }
-        if !next.contains(current) { next[next.firstIndex(of:nil) ?? 0] = current }
-        for i in ids.indices where next[i] == nil {
-            if let previous = remembered[ids[i]], !next.contains(previous) { next[i] = previous }
+        for (id,n) in live where home[n] == nil || home[n] == id {
+            remembered[id] = n
+        }
+        var next = [Int?](repeating:nil,count:ids.count)
+        // A disconnected display's current WS may have been temporarily
+        // borrowed by another display. Return it when its home comes back.
+        for i in ids.indices {
+            if let n = live[ids[i]], home[n] == nil || home[n] == ids[i] {
+                next[i] = n
+            }
+        }
+        if !next.contains(current) {
+            let target = home[current].flatMap { ids.firstIndex(of:$0) }
+            next[target ?? next.firstIndex(of:nil) ?? 0] = current
         }
         for i in ids.indices where next[i] == nil {
-            next[i] = workspaceNumbers.reversed().first { !next.contains($0) }!
+            let id = ids[i]
+            if let previous = remembered[id], !next.contains(previous),
+               home[previous] == nil || home[previous] == id {
+                next[i] = previous
+            } else if let assigned = workspaceNumbers.reversed().first(where: {
+                home[$0] == id && !next.contains($0)
+            }) {
+                next[i] = assigned
+            }
+        }
+        for i in ids.indices where next[i] == nil {
+            let free = workspaceNumbers.reversed().filter { !next.contains($0) }
+            let n = free.first { home[$0] == nil } ?? free[0]
+            next[i] = n
+            if home[n] == nil { home[n] = ids[i] }
         }
         displays = ids
         shown = next.compactMap { $0 }
@@ -53,13 +79,19 @@ public struct Spaces<ID: Hashable> {
     public mutating func cycleDisplay() {
         guard shown.count > 1 else { return }
         let i = focusedIndex
-        shown.swapAt(i,(i+1) % shown.count)
+        let j = (i+1) % shown.count
+        shown.swapAt(i,j)
+        home[shown[i]] = displays[i]
+        home[shown[j]] = displays[j]
     }
     public private(set) var owner: [ID:Int] = [:]
     public init() {}
     public mutating func select(_ n: Int) {
         guard workspaceNumbers.contains(n) else { return }
-        if !visible(n) { let i = focusedIndex; shown[i] = n }
+        if !visible(n) {
+            let i = home[n].flatMap { displays.firstIndex(of:$0) } ?? 0
+            shown[i] = n
+        }
         current = n
     }
     public mutating func register(_ id: ID) {

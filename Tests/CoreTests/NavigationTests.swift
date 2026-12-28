@@ -63,3 +63,16 @@ extension NavigationTests {
         XCTAssertEqual(layout.candidate(x:1280,y:57),0)
     }
 }
+
+extension NavigationTests {
+    func testEntryWithoutFocus() {
+        let tiles = [Rect(-900,40,450,900),Rect(-450,40,450,450),Rect(-450,490,450,450)]
+        XCTAssertEqual(Direction.left.entryIndex(in:tiles),0)
+        XCTAssertEqual(Direction.right.entryIndex(in:tiles),1)
+        XCTAssertEqual(Direction.up.entryIndex(in:tiles),0)
+        XCTAssertEqual(Direction.down.entryIndex(in:tiles),0)
+        XCTAssertEqual(Direction.down.entryIndex(in:Array(tiles.dropFirst())),1)
+        XCTAssertNil(Direction.left.entryIndex(in:[]))
+        XCTAssertEqual(Direction.up.entryIndex(in:[origin]),0)
+    }
+}

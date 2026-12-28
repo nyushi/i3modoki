@@ -288,7 +288,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
         events.beforeSwitch()
         let scanned = ProcessInfo.processInfo.systemUptime
         let alreadyShown = windows.spaces.visible(n)
+        let previous = windows.spaces.shown
         windows.spaces.select(n)
+        Trace.log("select ws=\(n) displays=\(windows.spaces.displays) before=\(previous) after=\(windows.spaces.shown) index=\(windows.spaces.focusedIndex)")
         updateTitle()
         if !alreadyShown { windows.apply(switching: true) }
         windows.returnFocus()

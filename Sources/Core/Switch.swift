@@ -123,3 +123,14 @@ public struct DisplayRecovery<Snapshot: Equatable> {
         return true
     }
 }
+
+extension VerifiedLayouts {
+    // Never apply stale geometry to a different group or screen.
+    public func repairs(_ n: Int, area: Rect, ids: [ID], actual: [Rect?]) -> [(ID,Rect,Rect)] {
+        guard actual.count == ids.count, let targets = restored(n,[area],ids) else { return [] }
+        return ids.indices.compactMap { i in
+            guard let frame = actual[i], frame != targets[i] else { return nil }
+            return (ids[i],frame,targets[i])
+        }
+    }
+}

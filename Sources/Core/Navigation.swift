@@ -68,3 +68,18 @@ public struct HoverTiles {
         return tiles.firstIndex { $0.hit(x:x,y:y) }
     }
 }
+
+extension Direction {
+    // Enter at the requested edge. Equal edges retain management order.
+    public func entryIndex(in frames: [Rect]) -> Int? {
+        func edge(_ r: Rect) -> Int {
+            switch self {
+            case .left: return r.x
+            case .right: return -(r.x + r.width)
+            case .up: return r.y
+            case .down: return -(r.y + r.height)
+            }
+        }
+        return frames.indices.min { edge(frames[$0]) < edge(frames[$1]) }
+    }
+}

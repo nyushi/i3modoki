@@ -83,8 +83,12 @@ final class Windows {
         }
     }
 
+    private func displayIDs(_ screens: [NSScreen]) -> [UInt32] {
+        screens.compactMap { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value }
+    }
+
     private func configure(_ screens: [NSScreen]) {
-        let ids = screens.compactMap { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value }
+        let ids = displayIDs(screens)
         if ids.count == screens.count { spaces.connect(ids) }
     }
 
@@ -628,6 +632,42 @@ final class Windows {
         returnFocus()
     }
 
+    // Correct only known windows. Do not scan, change WS ownership or learn
+    // minimum sizes from the intermediate frames macOS reports on wake.
+    func repairWakeFrames() {
+        guard !arranging, !overviewActive, preview == nil, AXIsProcessTrusted(),
+              NSEvent.pressedMouseButtons == 0 else { return }
+        let screens = screensInOrder
+        guard let top = screens.first?.frame.maxY, screens.count == spaces.shown.count,
+              displayIDs(screens) == spaces.displays else { return }
+        let bounds = screens.map { screen -> Rect in
+            let f = screen.frame
+            return Rect(Int(f.minX),Int(top-f.maxY),Int(f.width),Int(f.height))
+        }
+        guard let corner = ParkingCorner(bounds) else { return }
+        var corrected = 0
+        for w in saved.keys where !spaces.visible(spaces.owner[w]) && modes[w]?.showsEverywhere != true {
+            guard !w.hidden, let p = w.position, !corner.contains(x:Int(p.x),y:Int(p.y)),
+                  w.available else { continue }
+            w.write(kAXPositionAttribute,.cgPoint,CGPoint(x:corner.x,y:corner.y))
+            corrected += 1
+        }
+        for (i,n) in spaces.shown.enumerated() {
+            let f = screens[i].visibleFrame
+            let area = Rect(Int(f.minX),Int(top-f.maxY),Int(f.width),Int(f.height))
+            let group = order.filter { spaces.owner[$0] == n && lastVisible.contains($0) }
+            let frames = group.map { $0.frame }
+            for (w,actual,target) in verified.repairs(n,area:area,ids:group,actual:frames) {
+                guard saved[w] == nil, modes[w]?.isFloating != true, !w.hidden, w.available else { continue }
+                w.withAnimationSuppressed { ready in
+                    w.writeFrame(target,steps:ready ? target.frameSteps(from:actual) : target.placement(from:actual))
+                }
+                corrected += 1
+            }
+        }
+        Trace.log("wake repair shown=\(spaces.shown) corrected=\(corrected)")
+    }
+
     func apply(switching: Bool = false, rollback: Spaces<Window>? = nil, centerFloat: Window? = nil, recovering: Bool = false) {
         cancelPreview()
         guard !displayTransition, AXIsProcessTrusted(), let main = NSScreen.screens.first else {
@@ -753,7 +793,8 @@ final class Windows {
             if success {
                 for (i,n) in shown.enumerated() {
                     let group = visible.filter { self.spaces.owner[$0] == n }
-                    let frames = group.compactMap { $0.frame }
+                    // A late app resize must not replace a verified target during wake.
+                    let frames = group.compactMap { prior[$0] ?? $0.frame }
                     if frames.count == group.count {
                         self.verified.record(n,[areas[i]],group,frames)
                         self.unsafePairs.subtract(group)
@@ -768,11 +809,17 @@ final class Windows {
                 Trace.log("cycle rollback shown=\(rollback.shown)")
             }
             self.lastIssue = "Some windows could not be tiled"
+            if recovering && !prior.isEmpty {
+                Trace.log("wake layout failed; retaining verified frames")
+                self.repairWakeFrames()
+                return
+            }
             NSLog("layout failed; restoring previous frames")
             for w in visible where w.frame != before[w] { w.place(before[w]!) }
         }
         arrange(batches, limits: measuredLimits, prior: prior, attempt: 1) { success in
             if success || self.displayTransition { finish(success); return }
+            if recovering && !prior.isEmpty { finish(false); return }
             var fallback = [(Window,Rect)]()
             for (area,group) in batches {
                 guard let slots = area.pack(group.map { before[$0]! }) else {
@@ -886,6 +933,12 @@ final class Windows {
                 guard let f = w.frame else { done(false); return }
                 NSLog("pass=%d window=%lu requested=%@ settled=%@", attempt, CFHash(w.ax),
                       String(describing:r), String(describing:f))
+                if prior[w] != nil {
+                    // A restored window may be mid-resize. Don't infer a new
+                    // minimum from it or switch layouts on the next attempt.
+                    if f != r { retry = true }
+                    continue
+                }
                 var limit = limits[w] ?? Limit()
                 if f.width > r.width { limit.width = f.width }
                 if f.height > r.height { limit.height = f.height }
@@ -898,7 +951,7 @@ final class Windows {
                 if f.width > r.width || f.height > r.height { retry = true }
             }
             if retry && attempt < 3 {
-                self.arrange(batches, limits: measured, attempt: attempt + 1, done: done)
+                self.arrange(batches, limits: measured, prior: prior, attempt: attempt + 1, done: done)
                 return
             }
             if !corrected { self.verify(plan, done: done); return }
@@ -1115,7 +1168,24 @@ extension Windows {
     func navigate(from source: Window?, toward direction: Direction, moving: Bool) {
         focusGeneration += 1
         lastIssue = nil
-        guard let source, eligible(source, tiledOnly: false) else { return }
+        guard let source, eligible(source,tiledOnly:false), let origin = source.frame else {
+            guard !moving else { return }
+            let candidates = order.compactMap { w -> (Window,Rect)? in
+                guard eligible(w,tiledOnly:false), let frame = w.frame else { return nil }
+                return (w,frame)
+            }
+            let local = candidates.filter { modes[$0.0]?.showsEverywhere != true }
+            let tiles = local.filter { modes[$0.0]?.isFloating != true }
+            let pool = !tiles.isEmpty ? tiles : (!local.isEmpty ? local : candidates)
+            guard let index = direction.entryIndex(in:pool.map { $0.1 }) else { return }
+            let target = pool[index].0
+            emptySelection = nil
+            let globals = modes[target]?.showsEverywhere == true ? [] : visibleGlobals()
+            target.focus()
+            raisePrepared(globals,reason:"focusEntry")
+            Trace.log("focus entry ws=\(spaces.current) direction=\(direction) id=\(CFHash(target.ax))")
+            return
+        }
         if moving && modes[source, default: .tiled].isFloating {
             guard var point = source.position else { return }
             point.x += CGFloat(direction.vector.x * 40)
@@ -1123,7 +1193,6 @@ extension Windows {
             source.write(kAXPositionAttribute, .cgPoint, point)
             return
         }
-        guard let origin = source.frame else { return }
         let candidates = order.compactMap { w -> (Window, Rect)? in
             guard w != source, eligible(w, tiledOnly: moving), let rect = w.frame else { return nil }
             return (w, rect)

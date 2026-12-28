@@ -148,3 +148,23 @@ extension SwitchTests {
         XCTAssertNil(cache.restored(1,[Rect(0,0,900,1800)],[2,1]))
     }
 }
+
+extension SwitchTests {
+    func testWakeRepairOnlyTouchesDriftedWindows() {
+        var cache = VerifiedLayouts<Int>()
+        let area = Rect(-1800,30,1800,1000)
+        let frames = area.tiles(3)
+        cache.record(1,[area],[1,2,3],frames)
+        let drift = Rect(-1798,30,898,997)
+        let actual: [Rect?] = [drift,frames[1],nil]
+        let changes = cache.repairs(1,area:area,ids:[1,2,3],actual:actual)
+        XCTAssertEqual(changes.map { $0.0 },[1])
+        XCTAssertEqual(changes.first?.2,frames[0])
+        XCTAssertTrue(cache.repairs(1,area:area,ids:[1,2,3],actual:frames).isEmpty)
+        XCTAssertTrue(cache.repairs(1,area:area,ids:[2,1,3],actual:actual).isEmpty)
+        XCTAssertTrue(cache.repairs(1,area:frames[0],ids:[1,2,3],actual:actual).isEmpty)
+        cache.swapped(1,1,frames[1],2,frames[0])
+        XCTAssertTrue(cache.repairs(1,area:area,ids:[1,2,3],actual:actual).isEmpty)
+        XCTAssertTrue(cache.repairs(1,area:area,ids:[2,1,3],actual:frames).isEmpty)
+    }
+}

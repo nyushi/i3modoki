@@ -15,6 +15,9 @@ final class WindowEvents {
     }
     private var recovery = DisplayRecovery<[Screen]>()
     var recovering: Bool { recovery.pending }
+    private var wakeUntil = 0.0
+    private var earlyRepair: [Screen]?
+    private var wakeChecks = [DispatchWorkItem]()
     private var displayWork: DispatchWorkItem?
     private var mouseMonitor: Any?
     private var drag: Windows.Drag?
@@ -100,6 +103,8 @@ final class WindowEvents {
                 guard let self else { return }
                 Trace.log("display event=\(note.name.rawValue) shown=\(self.wm.spaces.shown)")
                 if note.name == NSWorkspace.willSleepNotification || note.name == NSWorkspace.screensDidSleepNotification {
+                    self.cancelWakeChecks()
+                    self.wakeUntil = 0
                     self.displayWork?.cancel()
                     self.wm.displayTransition = true
                     self.recovery.sleep()
@@ -108,7 +113,11 @@ final class WindowEvents {
                     self.wm.cancelPreview()
                 } else {
                     self.wm.displayTransition = true
-                    self.recovery.change(at:ProcessInfo.processInfo.systemUptime,wake:true)
+                    self.cancelWakeChecks()
+                    let now = ProcessInfo.processInfo.systemUptime
+                    self.wakeUntil = now + 9
+                    self.earlyRepair = nil
+                    self.recovery.change(at:now,wake:true)
                     self.checkDisplays()
                 }
             })
@@ -134,6 +143,25 @@ final class WindowEvents {
         }
     }
 
+    private func cancelWakeChecks() {
+        wakeChecks.forEach { $0.cancel() }
+        wakeChecks.removeAll()
+    }
+
+    private func verifyWake() {
+        cancelWakeChecks()
+        // Re-read the current verified layout so a subsequent swap or WS
+        // switch is never undone by a delayed pre-sleep snapshot.
+        for delay in [0.65,1.75,3.5] {
+            let check = DispatchWorkItem { [weak self] in
+                guard let self, !self.recovering else { return }
+                self.wm.repairWakeFrames()
+            }
+            wakeChecks.append(check)
+            DispatchQueue.main.asyncAfter(deadline:.now()+delay,execute:check)
+        }
+    }
+
     @objc private func displayChanged() {
         wm.displayTransition = true
         recovery.change(at:ProcessInfo.processInfo.systemUptime)
@@ -151,6 +179,12 @@ final class WindowEvents {
         }
         let valid = !snapshot.isEmpty && snapshot.count == screens.count &&
             Set(snapshot.map { $0.id }).count == screens.count
+        let waking = ProcessInfo.processInfo.systemUptime < wakeUntil
+        if waking, valid, !wm.arranging, !wm.overviewActive, snapshot != earlyRepair,
+           screens.count == wm.spaces.displays.count {
+            earlyRepair = snapshot
+            wm.repairWakeFrames()
+        }
         if !wm.arranging, !wm.overviewActive,
            recovery.ready(valid ? snapshot : nil, at:ProcessInfo.processInfo.systemUptime,
                           missingDisplay:screens.count < wm.spaces.displays.count) {
@@ -159,6 +193,7 @@ final class WindowEvents {
             dirty.removeAll()
             wm.scan(quick:true)
             wm.apply(recovering:true)
+            if waking { verifyWake() }
             if !wm.arranging { wm.onIdle?() }
             return
         }
@@ -236,6 +271,7 @@ final class WindowEvents {
     }
 
     deinit {
+        cancelWakeChecks()
         wm.displayTransition = false
         if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
         retry?.cancel()
