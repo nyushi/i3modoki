@@ -1,5 +1,11 @@
 import Foundation
 
+public func versionLabel(_ info: [String: Any]?) -> String {
+    guard let version = info?["CFBundleShortVersionString"] as? String, !version.isEmpty else { return "dev" }
+    guard let build = info?["CFBundleVersion"] as? String, !build.isEmpty else { return version }
+    return "\(version) (\(build))"
+}
+
 public struct Settings: Codable {
     public enum Modifier: String, Codable { case command, option, control, commandOption }
     public var modifier: Modifier = .command

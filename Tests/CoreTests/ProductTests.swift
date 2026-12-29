@@ -2,6 +2,14 @@ import XCTest
 import Core
 
 final class ProductTests: XCTestCase {
+    func testVersionLabel() {
+        var info = ["CFBundleShortVersionString": "1.2.3"]
+        XCTAssertEqual(versionLabel(info), "1.2.3")
+        info["CFBundleVersion"] = "42"
+        XCTAssertEqual(versionLabel(info), "1.2.3 (42)")
+        XCTAssertEqual(versionLabel(nil), "dev")
+    }
+
     func testSettings() throws {
         let settings = try Settings.load(Data("{}".utf8))
         XCTAssertTrue(settings.hideApps)

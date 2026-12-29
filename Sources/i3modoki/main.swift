@@ -102,7 +102,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
             entry.target = self
             return entry
         }
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+        let version = versionLabel(Bundle.main.infoDictionary)
         let name = Bundle.main.object(forInfoDictionaryKey:"CFBundleName") as? String ?? "i3modoki"
         _ = item("\(name)   \(version)   ·   " + (restoring ? "Restoring" : active ? "Running" : "Stopped"))
         if let issue = message ?? windows.lastIssue { _ = item(issue) }
