@@ -1,4 +1,4 @@
-# i3modoki 1.0.6
+# i3modoki 1.0.7
 
 macOS 13以降のApple Silicon Mac向けタイル型ウィンドウマネージャー。10個のワークスペースをキーボードとマウスで操作できます。
 
@@ -21,7 +21,7 @@ v1.0.4からApple Development署名で未公証のため、macOSが起動を制�
 
 ## ログイン時の自動起動
 
-常用する場所にアプリを置き、メニューの「Launch at Login」で登録・解除できます。初回は自動登録しません。「Approval Required…」が表示されたら選択して、macOSのログイン項目で許可してください。起動後の自動整列は別途 `startOnLaunch` で設定できます。
+常用する場所にアプリを置き、メニューの「Launch at Login」で登録・解除できます。初回は自動登録しません。「Retry…」が表示された場合はクリックして登録を再試行できます。「Approval Required…」が表示されたら選択して、macOSのログイン項目で許可してください。起動後の自動整列は別途 `startOnLaunch` で設定できます。
 
 ## キー操作
 

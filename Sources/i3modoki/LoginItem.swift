@@ -15,8 +15,8 @@ extension Delegate {
             entry.title = "Launch at Login — Approval Required…"
             entry.state = .mixed
         case .notFound:
-            entry.title = "Launch at Login — Unavailable"
-            entry.action = nil
+            entry.title = "Launch at Login — Retry…"
+            entry.state = .mixed
         @unknown default:
             entry.action = nil
         }
@@ -29,22 +29,28 @@ extension Delegate {
             switch service.status {
             case .enabled:
                 try service.unregister()
-            case .notRegistered:
+            case .notRegistered, .notFound:
+                // A failed status lookup need not prevent an explicit registration.
                 try service.register()
-                if service.status == .requiresApproval {
+                let status = service.status
+                if status == .requiresApproval || status == .notFound || status == .notRegistered {
                     SMAppService.openSystemSettingsLoginItems()
                 }
             case .requiresApproval:
                 SMAppService.openSystemSettingsLoginItems()
-            case .notFound:
-                return
             @unknown default:
                 return
             }
         } catch {
             let alert = NSAlert()
             alert.messageText = "Could not change Launch at Login"
-            alert.informativeText = error.localizedDescription
+            let nsError = error as NSError
+            alert.informativeText = """
+            \(nsError.localizedDescription) (\(nsError.domain) \(nsError.code))
+
+            To add i3modoki manually, open Login Items and add this app under Open at Login.
+            \(Bundle.main.bundlePath)
+            """
             alert.addButton(withTitle: "OK")
             alert.addButton(withTitle: "Open Login Items…")
             if alert.runModal() == .alertSecondButtonReturn {
