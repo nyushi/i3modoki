@@ -138,7 +138,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
             menu.addItem(.separator())
             _ = item("Pause and Show All Windows",#selector(pause))
         }
-        if bundled { _ = item("Reveal Settings in Finder",#selector(showSettings)) }
+        if bundled {
+            menu.addItem(.separator())
+            addLoginItem(to: menu)
+            _ = item("Reveal Settings in Finder", #selector(showSettings))
+        }
         _ = item("Restore Original Layout and Quit",#selector(undo))
         _ = item("Show All Windows and Quit",#selector(quit))
     }

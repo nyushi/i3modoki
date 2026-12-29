@@ -1,4 +1,4 @@
-# i3modoki 1.0.5
+# i3modoki 1.0.6
 
 macOS 13以降のApple Silicon Mac向けタイル型ウィンドウマネージャー。10個のワークスペースをキーボードとマウスで操作できます。
 
@@ -18,6 +18,10 @@ v1.0.4からApple Development署名で未公証のため、macOSが起動を制�
 3. AeroSpaceと旧版を終了し、アプリを開きます。システム設定の「プライバシーとセキュリティ」→「アクセシビリティ」で i3modoki を許可します。
 
 既定では起動時に自動整列します。元の配置に戻して終了するにはメニューの「Restore Original Layout and Quit」を選びます。[設定と復旧手順](packaging/START.md)
+
+## ログイン時の自動起動
+
+常用する場所にアプリを置き、メニューの「Launch at Login」で登録・解除できます。初回は自動登録しません。「Approval Required…」が表示されたら選択して、macOSのログイン項目で許可してください。起動後の自動整列は別途 `startOnLaunch` で設定できます。
 
 ## キー操作
 
