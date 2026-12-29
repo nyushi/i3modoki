@@ -83,3 +83,22 @@ extension Direction {
         return frames.indices.min { edge(frames[$0]) < edge(frames[$1]) }
     }
 }
+
+public enum DropZone: Equatable {
+    case center
+    case edge(Direction)
+}
+
+extension Rect {
+    // The middle half of each axis is the swap target. In a corner use
+    // relative distance, so portrait and landscape tiles behave alike.
+    public func dropZone(x px: Int, y py: Int) -> DropZone? {
+        guard hit(x:px,y:py) else { return nil }
+        let dx = (Double(px-x)+0.5)/Double(width)
+        let dy = (Double(py-y)+0.5)/Double(height)
+        let side = min(dx,1-dx), vertical = min(dy,1-dy)
+        if min(side,vertical) >= 0.25 { return .center }
+        if side < vertical { return .edge(dx < 0.5 ? .left : .right) }
+        return .edge(dy < 0.5 ? .up : .down)
+    }
+}

@@ -94,8 +94,9 @@ public struct Spaces<ID: Hashable> {
         }
         current = n
     }
-    public mutating func register(_ id: ID) {
-        if owner[id] == nil { owner[id] = current }
+    public mutating func register(_ id: ID, initialWorkspace: Int? = nil) {
+        guard owner[id] == nil else { return }
+        owner[id] = initialWorkspace.flatMap { workspaceNumbers.contains($0) ? $0 : nil } ?? current
     }
     public mutating func forget(_ id: ID) { owner[id] = nil }
     public mutating func move(_ focus: ID?, to n: Int) {

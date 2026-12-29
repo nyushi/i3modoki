@@ -9,12 +9,16 @@ public struct StackEntry: Equatable {
     // AX and Quartz can round display coordinates differently. Do not guess
     // between two windows of the same application with identical bounds.
     public func index(in stack: [StackEntry]) -> Int? {
-        let matches = stack.indices.filter { i in
+        var match: Int?
+        for i in stack.indices where stack[i].pid == pid {
             let r = stack[i].frame
-            return stack[i].pid == pid && abs(frame.x-r.x) <= 2 && abs(frame.y-r.y) <= 2 &&
-                abs(frame.width-r.width) <= 2 && abs(frame.height-r.height) <= 2
+            if abs(frame.x-r.x) <= 2 && abs(frame.y-r.y) <= 2 &&
+                abs(frame.width-r.width) <= 2 && abs(frame.height-r.height) <= 2 {
+                guard match == nil else { return nil }
+                match = i
+            }
         }
-        return matches.count == 1 ? matches.first : nil
+        return match
     }
 
     public static func covered(in stack: [StackEntry], pinned: [StackEntry]) -> Bool? {
@@ -23,11 +27,18 @@ public struct StackEntry: Equatable {
         for i in indices {
             let r = stack[i].frame
             for j in 0..<i where !indices.contains(j) {
-                let other = stack[j].frame
-                if min(r.x+r.width,other.x+other.width) > max(r.x,other.x) &&
-                   min(r.y+r.height,other.y+other.height) > max(r.y,other.y) { return true }
+                if r.overlaps(stack[j].frame) { return true }
             }
         }
         return false
+    }
+}
+
+// Chrome exposes some picture-in-picture panels as AXStandardWindow.
+// Unknown AX values are distinct from explicit disabled controls.
+public enum ChromePanel {
+    public static func excluded(layer: Int?, minimize: Bool?, zoom: Bool?, close: Bool?) -> Bool {
+        if let layer, layer > 0 { return true }
+        return minimize == false && zoom == false && close == false
     }
 }

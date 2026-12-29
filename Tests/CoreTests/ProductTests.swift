@@ -54,3 +54,43 @@ extension ProductTests {
         XCTAssertFalse(mode.visible(owner:1,current:2))
     }
 }
+
+extension ProductTests {
+    func testAppWorkspaces() throws {
+        XCTAssertTrue(try Settings.load(Data("{}".utf8)).appWorkspaces.isEmpty)
+        let json = #"{"appWorkspaces":{"demo":0,"other":9},"floatingApps":["demo"]}"#
+        let settings = try Settings.load(Data(json.utf8))
+        XCTAssertEqual(settings.appWorkspaces, ["demo": 0, "other": 9])
+        XCTAssertEqual(settings.floatingApps, ["demo"])
+        for bad in ["-1", "10", "true", "1.5", #""7""#] {
+            let data = Data("{\"appWorkspaces\":{\"demo\":\(bad)}}".utf8)
+            XCTAssertThrowsError(try Settings.load(data))
+        }
+    }
+}
+
+extension ProductTests {
+    func testLaunchPlacementExpiresUntilTermination() {
+        var launch = LaunchWorkspaces()
+        launch.rules = ["browser": 7, "terminal": 6]
+        var spaces = Spaces<Int>()
+        spaces.connect([1, 2])
+        spaces.select(3)
+        XCTAssertNil(launch.take(pid: 10, bundle: nil))
+        let initial = launch.take(pid: 10, bundle: "browser")
+        spaces.register(1, initialWorkspace: initial)
+        spaces.register(2, initialWorkspace: initial)
+        XCTAssertEqual(spaces.owner, [1: 7, 2: 7])
+        XCTAssertEqual(spaces.current, 3)
+        spaces.move(1, to: 8)
+        spaces.register(1, initialWorkspace: 7)
+        XCTAssertEqual(spaces.owner[1], 8)
+        spaces.forget(1)
+        spaces.forget(2)
+        spaces.register(3, initialWorkspace: launch.take(pid: 10, bundle: "browser"))
+        XCTAssertEqual(spaces.owner[3], 3)
+        XCTAssertEqual(launch.take(pid: 11, bundle: "terminal"), 6)
+        launch.terminated(10)
+        XCTAssertEqual(launch.take(pid: 10, bundle: "browser"), 7)
+    }
+}

@@ -19,3 +19,17 @@ final class StackingTests: XCTestCase {
         XCTAssertEqual(StackEntry.covered(in:[StackEntry(10,Rect(-499,0,500,801))],pinned:[pin]),false)
     }
 }
+
+extension StackingTests {
+    func testChromePiPAndElevatedWindows() {
+        XCTAssertTrue(ChromePanel.excluded(layer:3,minimize:nil,zoom:nil,close:nil))
+        XCTAssertTrue(ChromePanel.excluded(layer:nil,minimize:false,zoom:false,close:false))
+    }
+
+    func testChromeNormalAndIndeterminateWindows() {
+        XCTAssertFalse(ChromePanel.excluded(layer:0,minimize:true,zoom:true,close:true))
+        XCTAssertFalse(ChromePanel.excluded(layer:nil,minimize:nil,zoom:nil,close:nil))
+        XCTAssertFalse(ChromePanel.excluded(layer:0,minimize:false,zoom:false,close:true))
+        XCTAssertFalse(ChromePanel.excluded(layer:nil,minimize:false,zoom:nil,close:false))
+    }
+}

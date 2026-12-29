@@ -65,14 +65,15 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
         windows.onIdle = { [weak self] in self?.idle() }
         monitor = Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in
             guard let self else { return }
-            if !AXIsProcessTrusted() && self.active {
+            let trusted = AXIsProcessTrusted()
+            if !trusted && self.active {
                 self.suspend()
                 self.startWhenTrusted = true
-            } else if AXIsProcessTrusted() && self.startWhenTrusted {
+            } else if trusted && self.startWhenTrusted {
                 self.startWhenTrusted = false
                 self.start()
             }
-            self.updateTitle()
+            self.updateTitle(trusted: trusted)
         }
         updateTitle()
         if !bundled { start(); return }
@@ -164,6 +165,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
             catch { message = "Check i3modoki.json for errors"; updateTitle(); return }
         }
         if bundled { windows.hideApps = options.hideApps }
+        windows.launchWorkspaces.rules = options.appWorkspaces
         windows.floatingApps = Set(options.floatingApps)
         var bindings = Bindings()
         switch options.modifier {
@@ -250,16 +252,18 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
         return .terminateLater
     }
 
-    func updateTitle() {
+    func updateTitle(trusted: Bool = AXIsProcessTrusted()) {
         updateDisplayKey()
         let numbers = windows.spaces.shown.map { n in
             windows.spaces.shown.count > 1 && n == windows.spaces.current ? "[\(n)]" : String(n)
         }.joined(separator:" ")
-        let title = !AXIsProcessTrusted() ? "i3modoki Access Required" : restoring ? "i3modoki …" :
+        let title = !trusted ? "i3modoki Access Required" : restoring ? "i3modoki …" :
             windows.overviewActive ? "i3modoki Overview" : active ? "i3modoki \(numbers)" : "i3modoki Stopped"
         let issue = message ?? windows.lastIssue
-        status.button?.title = title + (issue != nil || displayKeyFailed || registrationFailures > 0 ? " !" : "")
-        status.button?.toolTip = issue ?? (Bundle.main.infoDictionary?["CFBundleName"] as? String)
+        let label = title + (issue != nil || displayKeyFailed || registrationFailures > 0 ? " !" : "")
+        let tip = issue ?? (Bundle.main.infoDictionary?["CFBundleName"] as? String)
+        if status.button?.title != label { status.button?.title = label }
+        if status.button?.toolTip != tip { status.button?.toolTip = tip }
     }
     @objc func showOverview() { overview?.open() }
     @objc func cycleDisplay() {

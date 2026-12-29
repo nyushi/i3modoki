@@ -6,22 +6,15 @@ public struct Limit {
     }
 }
 
-public func distribute(_ count: Int, across areas: [Rect]) -> [Int] {
-    guard !areas.isEmpty, count > 0 else { return [] }
-    var loads = areas.map { _ in 0 }
-    func share(_ i: Int) -> Double {
-        Double(areas[i].width * areas[i].height) / Double(loads[i] + 1)
-    }
-    return (0..<count).map { _ in
-        let i = areas.indices.max { share($0) < share($1) }!
-        loads[i] += 1
-        return i
-    }
-}
-
 // Reserve larger minimums first, then split remaining space evenly.
 private func split(_ space: Int, _ minimums: [Int]) -> [Int]? {
     guard minimums.reduce(0,+) <= space else { return nil }
+    // Equal minimums preserve the stable sort order, including odd pixels.
+    if let first = minimums.first, minimums.allSatisfy({ $0 == first }) {
+        let base = space / minimums.count
+        let extra = space % minimums.count
+        return minimums.indices.map { base + ($0 < extra ? 1 : 0) }
+    }
     var left = space
     var sizes = minimums
     let indices = minimums.indices.sorted { minimums[$0] > minimums[$1] }
@@ -34,6 +27,11 @@ private func split(_ space: Int, _ minimums: [Int]) -> [Int]? {
 }
 
 extension Rect {
+    func overlaps(_ other: Rect) -> Bool {
+        min(x + width, other.x + other.width) > max(x, other.x) &&
+        min(y + height, other.y + other.height) > max(y, other.y)
+    }
+
     public func screen(in areas: [Rect]) -> Int? {
         var best: Int?
         var overlap = 0
@@ -56,15 +54,21 @@ extension Rect {
         }
         var best: [Rect]?
         var score = Double.infinity
+        let minWidth = limits.lazy.map(\.width).min()!
+        let minHeight = limits.lazy.map(\.height).min()!
         for columns in 1...n {
+            if minWidth > 0 && columns > width / minWidth { break }
+            let rows = (n + columns - 1) / columns
+            if minHeight > 0 && rows > height / minHeight { continue }
             var start = 0
             let groups = (0..<columns).map { i -> ArraySlice<Limit> in
                 let end = start + n/columns + (i < n%columns ? 1 : 0)
                 defer { start = end }
                 return limits[start..<end]
             }
-            guard let widths = split(width, groups.map({ $0.map(\.width).max()! })) else { continue }
+            guard let widths = split(width, groups.map({ $0.lazy.map(\.width).max()! })) else { continue }
             var cells = [Rect]()
+            cells.reserveCapacity(n)
             var left = x
             var cost = 0.0
             for (group,w) in zip(groups,widths) {

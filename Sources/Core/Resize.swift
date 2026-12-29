@@ -47,7 +47,40 @@ public func resizedTiles(_ tiles: [Rect], source: Int, before: Rect, after: Rect
         move(horizontal:false,trailing:true,delta:after.y+after.height-before.y-before.height)
     }
     // A corner drag can cross independently aligned seams.
-    for (i,r) in result.enumerated() where r.screen(in:Array(result.prefix(i))) != nil { return tiles }
+    for (i,r) in result.enumerated() where result.prefix(i).contains(where: r.overlaps) { return tiles }
     func area(_ group: [Rect]) -> Int { group.reduce(0) { $0 + $1.width * $1.height } }
     return area(result) == area(tiles) ? result : tiles
+}
+
+// Return frames in window order, after swapping the two destination slots.
+// Prefer a shared edge that disturbs the fewest unrelated tiles.
+public func fittedSwap(_ cells: [Rect], _ a: Int, _ b: Int, limits: [Limit], area: Rect) -> [Rect]? {
+    guard cells.count == limits.count, cells.indices.contains(a), cells.indices.contains(b), a != b else { return nil }
+    var targets = cells
+    targets.swapAt(a,b)
+    let original = targets
+    func fits(_ frames: [Rect]) -> Bool {
+        frames.indices.allSatisfy { frames[$0].width >= limits[$0].width && frames[$0].height >= limits[$0].height }
+    }
+    if fits(targets) { return targets }
+    guard let tree = SplitTree.read(targets,in:area) else { return nil }
+    func cost(_ plan: [Rect]) -> Int {
+        plan.indices.filter { $0 != a && $0 != b && plan[$0] != original[$0] }.count
+    }
+    for i in [a,b] {
+        for width in [true,false] {
+            let r = targets[i]
+            let gap = width ? limits[i].width-r.width : limits[i].height-r.height
+            guard gap > 0 else { continue }
+            let options = [0,-gap].map { offset -> [Rect] in
+                let enlarged = width ? Rect(r.x+offset,r.y,r.width+gap,r.height)
+                                     : Rect(r.x,r.y+offset,r.width,r.height+gap)
+                return resizedTiles(targets,source:i,before:r,after:enlarged,minimums:limits)
+            }
+            if let best = options.filter({ width ? $0[i].width >= limits[i].width : $0[i].height >= limits[i].height })
+                .min(by:{ cost($0) < cost($1) }) { targets = best }
+        }
+    }
+    if fits(targets), SplitTree.read(targets,in:area) != nil { return targets }
+    return tree.frames(in:area,limits:limits)
 }

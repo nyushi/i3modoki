@@ -5,19 +5,21 @@ public struct Settings: Codable {
     public var modifier: Modifier = .command
     public var startOnLaunch = true
     public var hideApps = true
+    public var appWorkspaces: [String: Int] = [:]
     public var floatingApps: [String] = []
     public init() {}
 
-    public enum Invalid: Error { case unexpectedKey }
+    public enum Invalid: Error { case unexpectedKey, invalidWorkspace }
     public static func load(_ data: Data) throws -> Settings {
         struct Options: Decodable {
             let modifier: Modifier?
             let startOnLaunch: Bool?
             let hideApps: Bool?
+            let appWorkspaces: [String: Int]?
             let floatingApps: [String]?
         }
         guard let fields = try JSONSerialization.jsonObject(with:data) as? [String:Any],
-              Set(fields.keys).isSubset(of:["modifier","hideApps","floatingApps","startOnLaunch"]),
+              Set(fields.keys).isSubset(of:["modifier","hideApps","floatingApps","startOnLaunch","appWorkspaces"]),
               !fields.values.contains(where: { $0 is NSNull }) else { throw Invalid.unexpectedKey }
         let options = try JSONDecoder().decode(Options.self,from:data)
         var result = Settings()
@@ -25,7 +27,27 @@ public struct Settings: Codable {
         result.startOnLaunch = options.startOnLaunch ?? true
         result.hideApps = options.hideApps ?? true
         result.floatingApps = options.floatingApps ?? []
+        result.appWorkspaces = options.appWorkspaces ?? [:]
+        guard result.appWorkspaces.allSatisfy({ !$0.key.isEmpty && workspaceNumbers.contains($0.value) })
+        else { throw Invalid.invalidWorkspace }
         return result
+    }
+}
+
+// A process can outlive all of its windows. Only termination resets its rule.
+public struct LaunchWorkspaces {
+    private var assigned = Set<Int32>()
+    public var rules: [String: Int] = [:]
+    public init() {}
+
+    public mutating func take(pid: Int32, bundle: String?) -> Int? {
+        guard let bundle, let workspace = rules[bundle],
+              assigned.insert(pid).inserted else { return nil }
+        return workspace
+    }
+
+    public mutating func terminated(_ pid: Int32) {
+        assigned.remove(pid)
     }
 }
 

@@ -90,8 +90,7 @@ final class WindowEvents {
         audit = Timer.scheduledTimer(withTimeInterval:1.5,repeats:true) { [weak self] _ in
             guard let self, !self.recovering, !self.wm.arranging, !self.wm.overviewActive, self.pending == nil else { return }
             for w in self.wm.order where self.wm.spaces.visible(self.wm.spaces.owner[w]) {
-                var pid: pid_t = 0
-                if AXUIElementGetPid(w.ax,&pid) == .success { self.schedule(pid) }
+                self.schedule(w.pid)
             }
         }
         NotificationCenter.default.addObserver(self,selector:#selector(displayChanged),
@@ -133,6 +132,7 @@ final class WindowEvents {
                       app.processIdentifier != getpid() else { return }
                 let pid = app.processIdentifier
                 if note.name == NSWorkspace.didTerminateApplicationNotification {
+                    self.wm.applicationTerminated(pid)
                     self.detach(pid)
                 } else { self.attach(pid) }
                 self.schedule(pid)

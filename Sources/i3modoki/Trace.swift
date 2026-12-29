@@ -3,11 +3,16 @@ import Foundation
 // Only the packaged app records diagnostics. Never collect titles or typed text.
 enum Trace {
     private static let queue = DispatchQueue(label: "i3modoki.trace")
+    private static let logURL: URL? = {
+        let bundle = Bundle.main.bundleURL
+        guard bundle.pathExtension == "app" else { return nil }
+        return bundle.deletingLastPathComponent().appendingPathComponent("placement.log")
+    }()
+
     static func log(_ message: @autoclosure () -> String) {
-        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        guard let url = logURL else { return }
         let line = Data("\(Date().timeIntervalSince1970) \(message())\n".utf8)
         queue.async {
-            let url = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("placement.log")
             let flags = O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK
             var fd = open(url.path, flags, 0o600)
             guard fd >= 0 else { NSLog("placement.log unavailable"); return }

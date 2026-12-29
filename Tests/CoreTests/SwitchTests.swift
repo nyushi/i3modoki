@@ -26,10 +26,11 @@ final class SwitchTests: XCTestCase {
 
 extension SwitchTests {
     func testAppVisibility() {
-        XCTAssertTrue(canHideTogether([2,3], current: 1))
-        XCTAssertFalse(canHideTogether([1,2], current: 1))
-        XCTAssertFalse(canHideTogether([nil,2], current: 1))
-        XCTAssertFalse(canHideTogether([], current: 1))
+        XCTAssertFalse(canHideTogether([2,3], shown: [1,3]))
+        XCTAssertTrue(canHideTogether([2,3], shown: [1]))
+        XCTAssertFalse(canHideTogether([1,2], shown: [1]))
+        XCTAssertFalse(canHideTogether([nil,2], shown: [1]))
+        XCTAssertFalse(canHideTogether([], shown: [1]))
     }
 }
 
@@ -40,9 +41,6 @@ extension SwitchTests {
         let ids = [1,2,3]
         var cache = VerifiedLayouts<Int>()
         cache.record(1,area,ids,frames)
-        let plan = pairPlan(1,frames[0],3,frames[2])
-        XCTAssertEqual(plan.map { $0.0 }, [1,3])
-        XCTAssertEqual(plan.map { $0.1 }, [frames[2],frames[0]])
         cache.swapped(1, 1, frames[2], 3, frames[0])
         XCTAssertTrue(cache.matches(1,area,[3,2,1],frames))
         XCTAssertFalse(cache.matches(1,area,ids,frames))

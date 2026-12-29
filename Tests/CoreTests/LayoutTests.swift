@@ -8,10 +8,12 @@ final class LayoutTests: XCTestCase {
         XCTAssertEqual(Rect(-300,0,400,300).screen(in: [wide,tall]), 1)
         XCTAssertNil(Rect(3000,0,400,300).screen(in: [wide,tall]))
     }
-    func testBalance() {
-        let ids = distribute(11, across: [wide,tall,tall])
-        XCTAssertEqual(ids.filter { $0 == 0 }.count, 4)
-        XCTAssertEqual(Set(ids).count, 3)
+    func testOddGridPreservesEveryPixel() throws {
+        let area = Rect(-1003, 29, 1003, 703)
+        let limits = Array(repeating: Limit(width: 100, height: 90), count: 4)
+        let cells = try XCTUnwrap(area.layout(limits))
+        XCTAssertEqual(cells, [Rect(-1003, 29, 502, 352), Rect(-1003, 381, 502, 351),
+                               Rect(-501, 29, 501, 352), Rect(-501, 381, 501, 351)])
     }
     func testAdaptive() {
         XCTAssertEqual(wide.layout([Limit(),Limit(),Limit()]), wide.tiles(3))

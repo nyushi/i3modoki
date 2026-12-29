@@ -2,68 +2,6 @@ import AppKit
 import ApplicationServices
 import Core
 
-private func read(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
-    var value: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else { return nil }
-    return value
-}
-
-struct Window: Hashable {
-    let ax: AXUIElement
-    static func == (a: Window, b: Window) -> Bool { CFEqual(a.ax, b.ax) }
-    func hash(into h: inout Hasher) { h.combine(CFHash(ax)) }
-
-    var position: CGPoint? {
-        guard let v = read(ax, kAXPositionAttribute), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
-        var point = CGPoint.zero
-        return AXValueGetValue(v as! AXValue, .cgPoint, &point) ? point : nil
-    }
-
-    @discardableResult
-    func write<T>(_ key: String, _ type: AXValueType, _ value: T) -> AXError {
-        withAnimationSuppressed { _ in rawWrite(key,type,value) }
-    }
-
-    func withAnimationSuppressed<T>(_ body: (Bool) -> T) -> T {
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(ax,&pid) == .success else { return body(false) }
-        let app = AXUIElementCreateApplication(pid)
-        let key = "AXEnhancedUserInterface"
-        let initial = read(app,key) as? Bool
-        return withEnhancedUIOff(initial, set: { enabled in
-            let result = AXUIElementSetAttributeValue(app,key as CFString,
-                enabled ? kCFBooleanTrue : kCFBooleanFalse)
-            Trace.log("enhancedUI pid=\(pid) set=\(enabled) result=\(result.rawValue)")
-            return result == .success
-        }, restorationFailed: {
-            NSLog("AXEnhancedUserInterface restore failed pid=%d",pid)
-            Trace.log("enhancedUI restore FAILED pid=\(pid)")
-        }) { ready in
-            Trace.log("enhancedUI pid=\(pid) initial=\(String(describing:initial)) ready=\(ready)")
-            return body(ready)
-        }
-    }
-
-    func writeFrame(_ r: Rect, steps: [PlacementStep]) {
-        for step in steps {
-            let result: AXError
-            switch step {
-            case .move: result = rawWrite(kAXPositionAttribute,.cgPoint,CGPoint(x:r.x,y:r.y))
-            case .size: result = rawWrite(kAXSizeAttribute,.cgSize,CGSize(width:r.width,height:r.height))
-            }
-            Trace.log("write id=\(CFHash(ax)) step=\(step) result=\(result.rawValue)")
-        }
-    }
-
-    private func rawWrite<T>(_ key: String, _ type: AXValueType, _ value: T) -> AXError {
-        var copy = value
-        let encoded = withUnsafePointer(to: &copy) { AXValueCreate(type, $0) }!
-        let result = AXUIElementSetAttributeValue(ax, key as CFString, encoded)
-        if result != .success { NSLog("AX %@ error %d", key, result.rawValue) }
-        return result
-    }
-}
-
 final class Windows {
     typealias Mode = WindowMode
     var spaces = Spaces<Window>()
@@ -119,10 +57,15 @@ final class Windows {
     private var verified = VerifiedLayouts<Window>()
     private var adjusted = VerifiedLayouts<Window>()
     var onIdle: (() -> Void)?
+    var launchWorkspaces = LaunchWorkspaces()
     var floatingApps = Set<String>()
     var lastIssue: String?
     private var history = FocusHistory<Window>()
     private var focusGeneration = 0
+
+    private func visibleTiles(in n: Int) -> [Window] {
+        order.filter { lastVisible.contains($0) && spaces.owner[$0] == n }
+    }
 
     func counts(_ n: Int) -> Int {
         order.filter { spaces.owner[$0] == n && modes[$0,default:.tiled] == .tiled }.count
@@ -146,7 +89,7 @@ final class Windows {
             guard ticket == focusGeneration, n == spaces.current else { return }
             // apply() just validated these tiles. Avoid serial AX queries for
             // every window while restored apps may cover the global floats.
-            var candidates = order.filter { lastVisible.contains($0) && spaces.owner[$0] == n }
+            var candidates = visibleTiles(in: n)
             if candidates.isEmpty {
                 candidates = order.filter { spaces.owner[$0] == n && modes[$0,default:.tiled].isFloating &&
                     !modes[$0,default:.tiled].isGlobal && eligible($0,tiledOnly:false) }
@@ -174,7 +117,6 @@ final class Windows {
     }
 
     private struct Terminal {
-        let pid: pid_t
         let identifier: String?
     }
     private var terminals = [Window:Terminal]()
@@ -187,7 +129,7 @@ final class Windows {
     }
 
     func retryWakeTerminals() {
-        let pids = Set(awaitingTerminals.compactMap { terminals[$0]?.pid })
+        let pids = Set(awaitingTerminals.map(\.pid))
         guard !pids.isEmpty, !arranging, !overviewActive, !displayTransition,
               NSEvent.pressedMouseButtons == 0 else { return }
         let before = order
@@ -199,18 +141,18 @@ final class Windows {
         guard ProcessInfo.processInfo.systemUptime < wakeEnds else { return }
         awaitingTerminals.subtract(listed)
         let old = order.filter { w in
-            guard awaitingTerminals.contains(w), terminals[w]?.pid == pid else { return false }
+            guard awaitingTerminals.contains(w), w.pid == pid else { return false }
             var role: CFTypeRef?
             return AXUIElementCopyAttributeValue(w.ax,kAXRoleAttribute as CFString,&role) == .invalidUIElement
         }
         guard !old.isEmpty else { return }
         let new = listed.filter { spaces.owner[$0] == nil &&
-            read($0.ax,kAXSubroleAttribute) as? String == kAXStandardWindowSubrole }
+            readAX($0.ax,kAXSubroleAttribute) as? String == kAXStandardWindowSubrole }
         let incoming = Array(new)
         let previous = old.map { w in
             WakeIdentity(terminals[w]?.identifier,spaces.owner[w].flatMap { verified.frame($0,for:w) } ?? slots[w])
         }
-        let replacements = incoming.map { WakeIdentity(read($0.ax,kAXIdentifierAttribute) as? String,$0.frame) }
+        let replacements = incoming.map { WakeIdentity(readAX($0.ax,kAXIdentifierAttribute) as? String,$0.frame) }
         for (i,j) in WakeIdentity.matches(old:previous,new:replacements) {
             let w = old[i], next = incoming[j]
             guard let n = spaces.owner[w], let index = order.firstIndex(of:w) else { continue }
@@ -231,76 +173,125 @@ final class Windows {
             if lastVisible.remove(w) != nil { lastVisible.insert(next) }
             awaitingTerminals.remove(w)
             terminals[w] = nil
-            terminals[next] = Terminal(pid:pid,identifier:read(next.ax,kAXIdentifierAttribute) as? String)
+            terminals[next] = Terminal(identifier: replacements[j].identifier)
             Trace.log("wake rebind iTerm old=\(CFHash(w.ax)) new=\(CFHash(next.ax)) ws=\(n)")
         }
     }
 
-    private func register(_ w: Window, bundle: String?) {
-        if spaces.owner[w] == nil {
-            order.append(w)
-            if bundle == "com.googlecode.iterm2" {
-                var pid: pid_t = 0
-                if AXUIElementGetPid(w.ax,&pid) == .success {
-                    terminals[w] = Terminal(pid:pid,identifier:read(w.ax,kAXIdentifierAttribute) as? String)
-                }
-            }
-            Trace.log("register app=\(bundle ?? "?") id=\(CFHash(w.ax)) initialWS=\(spaces.current)")
-            if let bundle, floatingApps.contains(bundle) { modes[w] = .floating }
+    // Only probe newly discovered Chrome windows. Never inspect a URL,
+    // tab name, meeting title or any of the window's content.
+    private var chromePanels = Set<Window>()
+
+    func applicationTerminated(_ pid: pid_t) {
+        launchWorkspaces.terminated(pid)
+        chromePanels = chromePanels.filter { $0.pid != pid }
+    }
+
+    private func chromePanel(_ w: Window, stack: WindowStack = WindowStack()) -> Bool {
+        if chromePanels.contains(w) { return true }
+        let layer = stack.layer(of: w)
+        func enabled(_ key: String) -> Bool? {
+            guard let value = readAX(w.ax,key), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+            return readAX(value as! AXUIElement,kAXEnabledAttribute) as? Bool
         }
-        spaces.register(w)
+        let minimize = enabled(kAXMinimizeButtonAttribute)
+        let zoom = enabled(kAXZoomButtonAttribute)
+        let close = enabled(kAXCloseButtonAttribute)
+        let excluded = ChromePanel.excluded(layer:layer,minimize:minimize,zoom:zoom,close:close)
+        Trace.log("chrome id=\(CFHash(w.ax)) layer=\(String(describing:layer)) minimize=\(String(describing:minimize)) zoom=\(String(describing:zoom)) close=\(String(describing:close)) excluded=\(excluded)")
+        if excluded { chromePanels.insert(w) }
+        return excluded
+    }
+
+    private func register(_ w: Window, bundle: String?, initialWorkspace: Int?) {
+        guard spaces.owner[w] == nil else { return }
+        spaces.register(w, initialWorkspace: initialWorkspace)
+        order.append(w)
+        if bundle == "com.googlecode.iterm2" {
+            terminals[w] = Terminal(identifier: readAX(w.ax, kAXIdentifierAttribute) as? String)
+        }
+        if let bundle, floatingApps.contains(bundle) { modes[w] = .floating }
+        Trace.log("register app=\(bundle ?? "?") id=\(CFHash(w.ax)) initialWS=\(initialWorkspace ?? spaces.current)")
     }
 
     func discoverFocus(_ focus: Window?) {
         guard let w = focus, spaces.owner[w] == nil,
-              read(w.ax, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole else { return }
-        let app = NSWorkspace.shared.frontmostApplication
+              readAX(w.ax, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole else { return }
+        let app = NSRunningApplication(processIdentifier: w.pid)
+        if let app, app.bundleIdentifier == "com.google.Chrome",
+           chromePanel(w) { return }
         if let app, app.bundleIdentifier == "com.googlecode.iterm2",
            ProcessInfo.processInfo.systemUptime < wakeEnds {
             scan(quick:true,only:[app.processIdentifier])
         }
-        register(w,bundle:app?.bundleIdentifier)
+        guard spaces.owner[w] == nil else { return }
+        let initial = launchWorkspaces.take(pid: w.pid, bundle: app?.bundleIdentifier)
+        register(w, bundle: app?.bundleIdentifier, initialWorkspace: initial)
     }
 
     func scan(quick: Bool = false, only: Set<pid_t>? = nil) {
         guard AXIsProcessTrusted() else { NSLog("Accessibility permission required"); return }
         let startup = firstScan
         firstScan = false
-        let screens = screensInOrder
-        if startup { configure(screens) }
-        let top = screens.first?.frame.maxY ?? 0
-        let startupAreas = screens.map { Rect(Int($0.frame.minX),Int(top-$0.frame.maxY),Int($0.frame.width),Int($0.frame.height)) }
-        for screen in NSScreen.screens where !quick {
-            NSLog("display %@ visible=%@", screen.localizedName, NSStringFromRect(screen.visibleFrame))
+        var startupAreas = [Rect]()
+        if startup {
+            let screens = screensInOrder
+            configure(screens)
+            let top = screens.first?.frame.maxY ?? 0
+            startupAreas = screens.map { screen in
+                let f = screen.frame
+                return Rect(Int(f.minX), Int(top - f.maxY), Int(f.width), Int(f.height))
+            }
         }
+        if !quick {
+            for screen in NSScreen.screens {
+                NSLog("display %@ visible=%@", screen.localizedName, NSStringFromRect(screen.visibleFrame))
+            }
+        }
+        let stack = WindowStack()
         var reported = Set<Window>()
         let apps = only.map { $0.compactMap { NSRunningApplication(processIdentifier:$0) } }
             ?? NSWorkspace.shared.runningApplications
+        // Reconnection can replace a terminal in place. Keep indices so the
+        // missing-window check sees the replacement, not its old AX handle.
+        let indicesByPID = Dictionary(grouping: order.indices) { order[$0].pid }
         for app in apps where app.processIdentifier != getpid() {
             if let fixturePID, fixturePID != app.processIdentifier { continue }
             let root = AXUIElementCreateApplication(app.processIdentifier)
             AXUIElementSetMessagingTimeout(root, 0.3)
-            guard let list = read(root, kAXWindowsAttribute) as? [AXUIElement] else { continue }
-            let listed = Set(list.map { Window(ax:$0) })
+            guard let list = readAX(root, kAXWindowsAttribute) as? [AXUIElement] else { continue }
+            let windows = list.map { Window(ax: $0, pid: app.processIdentifier) }
+            let listed = Set(windows)
             reported.formUnion(listed)
+            if app.bundleIdentifier == "com.google.Chrome" {
+                chromePanels = chromePanels.filter { $0.pid != app.processIdentifier || listed.contains($0) }
+            }
             if app.bundleIdentifier == "com.googlecode.iterm2" {
                 reconnectTerminals(pid:app.processIdentifier,listed:listed)
             }
-            for w in order {
-                var pid: pid_t = 0
-                guard AXUIElementGetPid(w.ax,&pid) == .success, pid == app.processIdentifier else { continue }
+            for index in indicesByPID[app.processIdentifier] ?? [] {
+                let w = order[index]
                 if listed.contains(w) { missing[w] = nil }
                 else if !app.isHidden && saved[w] == nil {
                     missing[w] = min(2,(missing[w] ?? 0)+1)
                 }
             }
-            for ax in list {
-                if quick && spaces.owner[Window(ax: ax)] != nil { continue }
-                guard read(ax, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole else { continue }
-                let w = Window(ax: ax)
-                register(w,bundle:app.bundleIdentifier)
-                if startup, spaces.shown.count > 1, let i = w.frame?.screen(in:startupAreas), spaces.shown.indices.contains(i) {
-                    spaces.move(w,to:spaces.shown[i])
+            // Consume once per initial batch, only after a manageable window
+            // passes filtering. Empty scans and PiP panels must not count.
+            lazy var launch = launchWorkspaces.take(pid: app.processIdentifier, bundle: app.bundleIdentifier)
+            for w in windows {
+                let ax = w.ax
+                if quick && spaces.owner[w] != nil { continue }
+                if spaces.owner[w] == nil, app.bundleIdentifier == "com.google.Chrome",
+                   chromePanel(w, stack: stack) { continue }
+                guard readAX(ax, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole else { continue }
+                if spaces.owner[w] == nil {
+                    var initial = launch
+                    if initial == nil, startup, spaces.shown.count > 1,
+                       let i = w.frame?.screen(in: startupAreas), spaces.shown.indices.contains(i) {
+                        initial = spaces.shown[i]
+                    }
+                    register(w, bundle: app.bundleIdentifier, initialWorkspace: initial)
                 }
                 if quick { continue }
                 NSLog("%@ pid=%d window=%lu workspace=%d frame=%@ writable=%d", app.localizedName ?? "?",
@@ -313,10 +304,7 @@ final class Windows {
             // Keep the existing assignment until the window disappears from it.
             if reported.contains(w) { return false }
             if awaitingTerminals.contains(w), ProcessInfo.processInfo.systemUptime < wakeEnds { return false }
-            if let only {
-                var pid: pid_t = 0
-                if AXUIElementGetPid(w.ax,&pid) == .success && !only.contains(pid) { return false }
-            }
+            if let only, !only.contains(w.pid) { return false }
             var role: CFTypeRef?
             guard AXUIElementCopyAttributeValue(w.ax, kAXRoleAttribute as CFString, &role) == .invalidUIElement else { return false }
             missing[w] = nil
@@ -336,9 +324,9 @@ final class Windows {
 
     var focused: Window? {
         guard let app = NSWorkspace.shared.frontmostApplication,
-              let ax = read(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute),
+              let ax = readAX(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute),
               CFGetTypeID(ax) == AXUIElementGetTypeID() else { return nil }
-        return Window(ax: ax as! AXUIElement)
+        return Window(ax: ax as! AXUIElement, pid: app.processIdentifier)
     }
 
     var focusedMode: Mode { focused.flatMap { modes[$0] } ?? .tiled }
@@ -394,18 +382,17 @@ final class Windows {
 
     private var resizePreview = [Window:Rect]()
     private var lastResizeRead = -Double.infinity
-    private var preview: (window: Window, original: Rect)?
+    private var dropHover: (window: Window, zone: DropZone)?
+    private lazy var dropPreview = DropPreview()
 
     func cancelPreview() {
+        if dropHover != nil {
+            dropHover = nil
+            dropPreview.hide()
+        }
         let changed = resizePreview
         resizePreview.removeAll()
         for (w,r) in changed where !displayTransition && w.frame != r { w.place(r) }
-        guard let old = preview else { return }
-        preview = nil
-        guard let f = old.window.frame, f != old.original else { return }
-        old.window.withAnimationSuppressed { _ in
-            old.window.writeFrame(old.original,steps:old.original.frameSteps(from:f))
-        }
     }
 
     func beginDrag(at point: CGPoint) -> Drag? {
@@ -437,7 +424,7 @@ final class Windows {
 
     private func resizeTiles(source: Window, original: Rect, actual: Rect, ending: Bool) {
         let n = spaces.current
-        let group = order.filter { lastVisible.contains($0) && spaces.owner[$0] == n }
+        let group = visibleTiles(in: n)
         let frames = group.compactMap { verified.frame(n,for:$0) }
         guard let index = group.firstIndex(of:source), frames.count == group.count else {
             cancelPreview()
@@ -460,29 +447,111 @@ final class Windows {
             return
         }
         resizePreview.removeAll()
+        commitTiles(n,group:group,frames:frames,targets:targets,affected:affected)
+    }
+
+    private func commitTiles(_ n: Int, group: [Window], frames: [Rect], targets: [Rect],
+                             affected: [Int], tree: SplitTree? = nil,
+                             edge: (Int,Direction,[Rect])? = nil, swap: (Int,Int)? = nil) {
         arranging = true
-        let plan = affected.map { (group[$0],targets[$0]) }
-        placeTiles(plan) { _ in
-            defer { self.arranging = false; self.onIdle?() }
-            guard !self.displayTransition, !self.overviewActive, self.spaces.current == n else { return }
-            var settled = frames
-            var valid = true
-            for i in affected {
-                guard let f = group[i].frame, targets[i].filled(by:f) || targets[i].fitsGrid(f) else {
-                    valid = false
-                    break
+        let area = verified.area(n,ids:group)
+        var limits = group.map { measuredLimits[$0] ?? Limit(width:160,height:100) }
+        let initialLimits = limits
+        func finish() {
+            self.arranging = false
+            self.onIdle?()
+        }
+        func attempt(_ proposed: [Rect], _ indices: [Int], _ pass: Int) {
+            let plan = indices.map { (group[$0],proposed[$0]) }
+            self.placeTiles(plan) { _ in
+                guard !self.displayTransition, !self.overviewActive, self.spaces.current == n else {
+                    finish()
+                    return
                 }
-                settled[i] = f
-            }
-            if valid, self.verified.recordResize(n,ids:group,frames:settled) {
-                for i in affected { self.slots[group[i]] = targets[i] }
-                self.adjusted.copyGeometry(n,from:self.verified,frames:targets)
-                Trace.log("resize ws=\(n) changed=\(affected.count) slots=\(targets)")
-            } else {
-                for i in affected where group[i].frame != frames[i] { group[i].place(frames[i]) }
-                Trace.log("resize rollback ws=\(n)")
+                var settled = frames
+                var valid = true
+                var readable = true
+                for i in indices {
+                    let target = proposed[i]
+                    guard let f = group[i].frame else {
+                        Trace.log("resize unreadable id=\(CFHash(group[i].ax)) pass=\(pass)")
+                        readable = false
+                        valid = false
+                        continue
+                    }
+                    settled[i] = f
+                    if target.filled(by:f) || target.fitsGrid(f) { continue }
+                    Trace.log("resize mismatch pass=\(pass) id=\(CFHash(group[i].ax)) target=\(target) actual=\(f)")
+                    // After a second write, accept a size-capped app only if it
+                    // is anchored inside its slot and cannot cover neighbours.
+                    if tree != nil && pass > 1 && target.containsFrame(f) && f.x == target.x && f.y == target.y { continue }
+                    valid = false
+                }
+                if valid, self.verified.recordResize(n,ids:group,frames:settled) {
+                    for i in indices {
+                        self.slots[group[i]] = proposed[i]
+                        if limits[i].width > initialLimits[i].width || limits[i].height > initialLimits[i].height {
+                            self.measuredLimits[group[i]] = limits[i]
+                        }
+                    }
+                    if let (i,j) = swap {
+                        let a = group[i], b = group[j]
+                        _ = exchange(&self.order,a,b)
+                        self.verified.swapped(n,a,settled[i],b,settled[j])
+                        var ordered = proposed
+                        ordered.swapAt(i,j)
+                        self.adjusted.copyGeometry(n,from:self.verified,frames:ordered)
+                        Trace.log("swap refit committed ws=\(n) changed=\(indices.count)")
+                    } else {
+                        self.adjusted.copyGeometry(n,from:self.verified,frames:proposed,tree:tree)
+                    }
+                    if let edge {
+                        self.adjusted.rememberEdge(n,index:edge.0,direction:edge.1,frames:edge.2)
+                    }
+                    Trace.log("resize ws=\(n) pass=\(pass) changed=\(indices.count) slots=\(proposed)")
+                    finish()
+                    return
+                }
+                if !valid, readable, pass < 3, let tree, let area,
+                   let next = tree.refit(in:area,targets:proposed,actual:settled,limits:&limits) {
+                    // Include newly affected neighbours as well as all earlier
+                    // writes, so rollback always covers the full transaction.
+                    let changed = group.indices.filter { indices.contains($0) || proposed[$0] != next[$0] }
+                    if changed.allSatisfy({ self.eligible(group[$0],tiledOnly:true) }) {
+                        attempt(next,changed,pass+1)
+                        return
+                    }
+                }
+                for i in indices where group[i].frame != frames[i] { group[i].place(frames[i]) }
+                self.lastIssue = "Window size limits prevent this layout"
+                Trace.log("resize rollback ws=\(n) pass=\(pass)")
+                finish()
             }
         }
+        attempt(targets,affected,1)
+    }
+
+    private func splitDrop(_ drag: Drag, target: Window, direction: Direction, ending: Bool) -> Bool {
+        let n = drag.workspace
+        let group = visibleTiles(in: n)
+        let cells = group.compactMap { slots[$0] }
+        guard cells.count == group.count,
+              let source = group.firstIndex(of:drag.source), let dest = group.firstIndex(of:target),
+              let area = verified.area(n,ids:group), let before = verified.restored(n,[area],group),
+              let tree = adjusted.tree(n,ids:group) ?? SplitTree.read(cells,in:area),
+              let changed = tree.inserting(source,beside:dest,toward:direction) else { return false }
+        let limits = group.map { measuredLimits[$0] ?? Limit(width:160,height:100) }
+        guard let targets = changed.proposed(in:area,limits:limits) else { return false }
+        if !ending {
+            dropHover = (target,.edge(direction))
+            dropPreview.show(targets[source])
+            return true
+        }
+        let affected = group.indices.filter { $0 == source || $0 == dest || cells[$0] != targets[$0] }
+        guard affected.allSatisfy({ eligible(group[$0],tiledOnly:true) }) else { return false }
+        Trace.log("drag split ws=\(n) source=\(source) target=\(dest) direction=\(direction)")
+        commitTiles(n,group:group,frames:before,targets:targets,affected:affected,tree:changed)
+        return true
     }
 
     func updateDrag(_ drag: Drag, at point: CGPoint, ending: Bool = false) {
@@ -495,9 +564,13 @@ final class Windows {
         let x = Int(floor(point.x)), y = Int(floor(point.y))
         let index = drag.layout.candidate(x:x,y:y)
         let target = index.map { drag.targets[$0] }
+        let zone = index.flatMap { drag.layout.tiles[$0].dropZone(x:x,y:y) }
+        if !ending, let hover = dropHover, hover.window == target && hover.zone == zone { return }
+        let wasHovering = dropHover != nil
+        if wasHovering { cancelPreview() }
         // macOS resize handles extend a few points across a shared edge.
         // Resolve the actual source after the first resize event.
-        if preview == nil && (drag.nearEdge || ending || !resizePreview.isEmpty) {
+        if !wasHovering && (drag.nearEdge || ending || !resizePreview.isEmpty) {
             let now = ProcessInfo.processInfo.systemUptime
             if !ending && now - lastResizeRead < 1.0/30.0 { return }
             lastResizeRead = now
@@ -521,8 +594,7 @@ final class Windows {
             }
         }
         // No AX traffic on repeated mouse events inside the same tile.
-        if !ending && target == preview?.window { return }
-        if target != preview?.window { cancelPreview() }
+        if !ending && target == nil { return }
         guard let f = w.frame, f != r, eligible(w,tiledOnly:true) else {
             cancelPreview()
             return
@@ -532,22 +604,22 @@ final class Windows {
            !unsafePairs.contains(w), !unsafePairs.contains(other),
            eligible(other,tiledOnly:true),
            verified.frame(spaces.current,for:other) == drag.layout.tiles[i],
-           preview != nil || other.frame == drag.layout.tiles[i] {
+           other.frame == drag.layout.tiles[i] {
             let second = drag.layout.tiles[i]
-            if ending {
+            if case .edge(let direction) = zone {
+                if splitDrop(drag,target:other,direction:direction,ending:ending) { return }
+                if ending {
+                    lastIssue = "Could not split this tile"
+                    w.withAnimationSuppressed { _ in w.writeFrame(r,steps:r.frameSteps(from:f)) }
+                }
+                return
+            } else if ending {
                 // swapPair owns verification and rollback from this point.
-                preview = nil
                 Trace.log("drag swap id=\(CFHash(w.ax)) target=\(CFHash(other.ax)) drop=\(x),\(y)")
                 swapPair(w,r,other,second)
             } else {
-                let a = slots[w]?.slotForSwap(actual:r) ?? r
-                let b = slots[other]?.slotForSwap(actual:second) ?? second
-                let destination = a.swapTarget(previous:b,actual:second)
-                preview = (other,second)
-                Trace.log("drag hover id=\(CFHash(w.ax)) target=\(CFHash(other.ax))")
-                other.withAnimationSuppressed { _ in
-                    other.writeFrame(destination,steps:destination.frameSteps(from:second))
-                }
+                dropHover = (other,.center)
+                dropPreview.show(slots[other]?.slotForSwap(actual:second) ?? second)
             }
             return
         }
@@ -588,22 +660,11 @@ final class Windows {
         let globals = visibleGlobals()
         guard !globals.isEmpty else { return }
         let pins: [StackEntry] = globals.compactMap { w in
-            var pid: pid_t = 0
-            guard AXUIElementGetPid(w.ax,&pid) == .success, let frame = w.frame else { return nil }
+            let pid = w.pid
+            guard let frame = w.frame else { return nil }
             return StackEntry(pid,frame)
         }
-        guard pins.count == globals.count,
-              let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],
-                                                     kCGNullWindowID) as? [[String:Any]] else { return }
-        let stack: [StackEntry] = rows.compactMap { row in
-            guard row[kCGWindowLayer as String] as? Int == 0,
-                  let pid = row[kCGWindowOwnerPID as String] as? Int32, pid != getpid(),
-                  let bounds = row[kCGWindowBounds as String] as? [String:Any],
-                  let f = CGRect(dictionaryRepresentation:bounds as CFDictionary),
-                  f.width > 1, f.height > 1,
-                  (row[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { return nil }
-            return StackEntry(pid,Rect(Int(f.minX),Int(f.minY),Int(f.width),Int(f.height)))
-        }
+        guard pins.count == globals.count, let stack = WindowStack().normalWindows() else { return }
         let covered = StackEntry.covered(in:stack,pinned:pins)
         let state = covered.map { $0 ? "covered" : "clear" } ?? "unmatched"
         if previousCoverage != state {
@@ -654,7 +715,7 @@ final class Windows {
     var hideApps = CommandLine.arguments.contains("--hide-apps")
 
     private func isHidden(_ pid: pid_t) -> Bool? {
-        read(AXUIElementCreateApplication(pid), kAXHiddenAttribute) as? Bool
+        readAX(AXUIElementCreateApplication(pid), kAXHiddenAttribute) as? Bool
     }
 
     private func setHidden(_ pid: pid_t, _ hidden: Bool) -> AXError {
@@ -708,8 +769,8 @@ final class Windows {
             if fields.contains("park") { parked.insert(id) }
         }
         for w in order where parked.contains(CFHash(w.ax)) {
-            var pid: pid_t = 0
-            guard AXUIElementGetPid(w.ax, &pid) == .success, owners[CFHash(w.ax)] == pid,
+            let pid = w.pid
+            guard owners[CFHash(w.ax)] == pid,
                   isHidden(pid) == true, let app = NSRunningApplication(processIdentifier: pid) else { continue }
             hiddenByUs[pid] = app
             _ = reveal(pid)
@@ -731,14 +792,12 @@ final class Windows {
                       AXIsProcessTrusted() else { return }
                 var retried = Set<pid_t>()
                 for w in outgoing {
-                    var pid: pid_t = 0
-                    guard AXUIElementGetPid(w.ax,&pid) == .success,
-                          let app = NSRunningApplication(processIdentifier:pid),
+                    let pid = w.pid
+                    guard let app = NSRunningApplication(processIdentifier:pid),
                           !app.isTerminated, !app.isHidden, !retried.contains(pid) else { continue }
                     let owned = self.hiddenByUs[pid]?.isTerminated == false && !self.revealing.contains(pid)
-                    let canHide = owned && index == 0 && !self.order.contains { other in
-                        var otherPID: pid_t = 0
-                        return AXUIElementGetPid(other.ax,&otherPID) == .success && otherPID == pid &&
+                    let canHide = owned && index == 0 && !self.chromePanels.contains(where: { $0.pid == pid }) && !self.order.contains { other in
+                        other.pid == pid &&
                             (self.spaces.visible(self.spaces.owner[other]) || self.modes[other]?.showsEverywhere == true)
                     }
                     let action = concealRepair(owner:self.spaces.owner[w],shown:self.spaces.shown,
@@ -775,20 +834,18 @@ final class Windows {
     // Never claim ownership of an app hidden independently by the user.
     private func updateVisibility() -> (skip: Set<Window>, returning: Set<Window>) {
         guard hideApps else { return ([],[]) }
-        var groups = [pid_t:[Window]]()
-        for w in order {
-            var pid: pid_t = 0
-            if AXUIElementGetPid(w.ax, &pid) == .success { groups[pid,default:[]].append(w) }
-        }
+        let groups = Dictionary(grouping: order, by: \.pid)
         var skip = Set<Window>()
         var returning = Set<Window>()
         var targets = Set<pid_t>()
         for (pid,group) in groups {
-            let owners: [Int?] = group.map { w in
-                guard !modes[w,default:.tiled].showsEverywhere, w.available, w.canTile else { return nil }
-                return spaces.owner[w]
-            }
-            if !owners.isEmpty && owners.allSatisfy({ $0 != nil && !spaces.visible($0) }) { targets.insert(pid) }
+            // Hiding the entire browser would also hide the unmanaged PiP.
+            if chromePanels.contains(where: { $0.pid == pid }) { continue }
+            // Decide from local state before asking any other process for AX attributes.
+            let owners = group.map { modes[$0]?.showsEverywhere == true ? nil : spaces.owner[$0] }
+            guard canHideTogether(owners, shown: spaces.shown),
+                  group.allSatisfy({ $0.available && $0.canTile }) else { continue }
+            targets.insert(pid)
         }
         for pid in Array(hiddenByUs.keys) where !targets.contains(pid) {
             if reveal(pid) { returning.formUnion(groups[pid] ?? []) }
@@ -817,7 +874,9 @@ final class Windows {
     }
 
     private var baseline = [Window:Rect]()
-    var displayTransition = false
+    var displayTransition = false {
+        didSet { if displayTransition { cancelPreview() } }
+    }
     private(set) var arranging = false
     private var unsafePairs = Set<Window>()
 
@@ -844,7 +903,7 @@ final class Windows {
                 completion(ok && self.saved.isEmpty && self.hiddenByUs.isEmpty)
             }
             if plan.isEmpty { finish(true) }
-            else { self.fitPair(plan,completion:finish) }
+            else { self.settleFrames(plan,completion:finish) }
         }
     }
 
@@ -859,7 +918,7 @@ final class Windows {
     // Correct only known windows. Do not scan, change WS ownership or learn
     // minimum sizes from the intermediate frames macOS reports on wake.
     func repairWakeFrames() {
-        guard !arranging, !overviewActive, preview == nil, resizePreview.isEmpty, AXIsProcessTrusted(),
+        guard !arranging, !overviewActive, dropHover == nil, resizePreview.isEmpty, AXIsProcessTrusted(),
               NSEvent.pressedMouseButtons == 0 else { return }
         let screens = screensInOrder
         guard let top = screens.first?.frame.maxY, screens.count == spaces.shown.count,
@@ -879,7 +938,7 @@ final class Windows {
         for (i,n) in spaces.shown.enumerated() {
             let f = screens[i].visibleFrame
             let area = Rect(Int(f.minX),Int(top-f.maxY),Int(f.width),Int(f.height))
-            let group = order.filter { spaces.owner[$0] == n && lastVisible.contains($0) }
+            let group = visibleTiles(in: n)
             let frames = group.map { $0.frame }
             for (w,actual,target) in verified.repairs(n,area:area,ids:group,actual:frames) {
                 guard saved[w] == nil, modes[w]?.isFloating != true, !w.hidden, w.available else { continue }
@@ -1002,7 +1061,8 @@ final class Windows {
             let group = visible.filter { spaces.owner[$0] == n }
             if group.isEmpty { continue }
             if (switching || shown.count > 1) && verified.matches(n,[areas[i]],group,group.compactMap { before[$0] }) { continue }
-            if let frames = adjusted.restored(n,[areas[i]],group) {
+            if let frames = adjusted.projected(n,area:areas[i],ids:group,
+                limits:group.map({ measuredLimits[$0] ?? Limit(width:160,height:100) })) {
                 for (w,r) in zip(group,frames) { prior[w] = r }
             } else if recovering, let frames = verified.restored(n,[areas[i]],group) {
                 for (w,r) in zip(group,frames) { prior[w] = r }
@@ -1188,155 +1248,34 @@ final class Windows {
     }
 }
 
-extension Window {
-    var hidden: Bool {
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(ax, &pid) == .success else { return true }
-        return NSRunningApplication(processIdentifier: pid)?.isHidden != false
-    }
-
-    var canMove: Bool {
-        var writable = DarwinBoolean(false)
-        return AXUIElementIsAttributeSettable(ax,kAXPositionAttribute as CFString,&writable) == .success &&
-            writable.boolValue
-    }
-
-    var canTile: Bool {
-        [kAXPositionAttribute,kAXSizeAttribute].allSatisfy { key in
-            var writable = DarwinBoolean(false)
-            return AXUIElementIsAttributeSettable(ax, key as CFString, &writable) == .success &&
-                writable.boolValue
-        }
-    }
-
-    func place(_ r: Rect) {
-        withAnimationSuppressed { _ in writeFrame(r,steps:[.size,.move,.size]) }
-    }
-
-    var available: Bool {
-        read(ax, kAXMinimizedAttribute) as? Bool == false &&
-        read(ax, "AXFullScreen") as? Bool != true
-    }
-
-    var frame: Rect? {
-        var values: CFArray?
-        let keys = [kAXPositionAttribute, kAXSizeAttribute] as CFArray
-        if AXUIElementCopyMultipleAttributeValues(ax, keys, [], &values) == .success,
-           let pair = values as? [AnyObject], pair.count == 2,
-           CFGetTypeID(pair[0]) == AXValueGetTypeID(), CFGetTypeID(pair[1]) == AXValueGetTypeID() {
-            var origin = CGPoint.zero
-            var dimensions = CGSize.zero
-            if AXValueGetValue(pair[0] as! AXValue, .cgPoint, &origin),
-               AXValueGetValue(pair[1] as! AXValue, .cgSize, &dimensions),
-               dimensions.width > 0, dimensions.height > 0 {
-                return Rect(Int(origin.x), Int(origin.y), Int(dimensions.width), Int(dimensions.height))
-            }
-        }
-        // Some applications only implement individual attribute reads.
-        guard let p = position, let value = read(ax, kAXSizeAttribute),
-              CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
-        var size = CGSize.zero
-        guard AXValueGetValue(value as! AXValue, .cgSize, &size),
-              size.width > 0, size.height > 0 else { return nil }
-        return Rect(Int(p.x), Int(p.y), Int(size.width), Int(size.height))
-    }
-
-    func focus() {
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(ax, &pid) == .success,
-              let app = NSRunningApplication(processIdentifier: pid) else { return }
-        let activated = app.activate(options: [.activateIgnoringOtherApps])
-        let result = AXUIElementSetAttributeValue(ax, kAXMainAttribute as CFString, kCFBooleanTrue)
-        let raised = AXUIElementPerformAction(ax, kAXRaiseAction as CFString)
-        if !activated || result != .success || raised != .success {
-            NSLog("Focus pid=%d activated=%d main=%d raise=%d", pid, activated, result.rawValue, raised.rawValue)
-        }
-    }
-}
-
 extension Windows {
     private func eligible(_ w: Window, tiledOnly: Bool) -> Bool {
         let tiled = !modes[w, default: .tiled].isFloating
         guard saved[w] == nil, (missing[w] ?? 0) < 2, modes[w,default:.tiled].visible(owner:spaces.owner[w],current:spaces.current),
               tiled || !tiledOnly,
               w.available, !tiled || w.canTile else { return false }
-        var pid: pid_t = 0
-        return AXUIElementGetPid(w.ax, &pid) == .success &&
-            NSRunningApplication(processIdentifier: pid)?.isHidden == false
+        return !w.hidden
     }
 
-    // Poll only the two affected windows. Do not interrupt an animation
-    // with another AX write while its geometry is still changing.
-    func fitPair(_ plan: [(Window,Rect)], swapping: Bool = false, completion: @escaping (Bool) -> Void) {
-        let start = ProcessInfo.processInfo.systemUptime
-        var transitions = [Window:SlotTransition]()
-        var timeout = 1.6
-        var seen = [Window:Rect]()
-        func check() {
-            let elapsed = ProcessInfo.processInfo.systemUptime - start
-            var complete = true
-            var requests = [(Window,Rect,PlacementStep)]()
-            for (w,slot) in plan {
-                guard let f = w.frame else { completion(false); return }
-                if seen[w] != f {
-                    Trace.log("sample id=\(CFHash(w.ax)) actual=\(f) target=\(slot)")
-                    seen[w] = f
-                }
-                if transitions[w] == nil && !slot.filled(by:f) {
-                    let sent = w.withAnimationSuppressed { ready -> Bool in
-                        var pid: pid_t = 0
-                        if !ready, AXUIElementGetPid(w.ax,&pid) == .success,
-                           NSRunningApplication(processIdentifier:pid)?.bundleIdentifier == "com.googlecode.iterm2" {
-                            transitions[w] = SlotTransition(serialized:true)
-                            timeout = 3.0
-                            Trace.log("serialized fallback id=\(CFHash(w.ax))")
-                            return false
-                        }
-                        let steps = transitions[w,default:SlotTransition()].beginSwap(f,target:slot,at:elapsed)
-                        w.writeFrame(slot,steps:steps)
-                        transitions[w]?.didWrite(at:ProcessInfo.processInfo.systemUptime-start)
-                        return true
-                    }
-                    if sent { complete = false; continue }
-                }
-                switch transitions[w,default:SlotTransition()].observe(f,target:slot,at:elapsed,allowGrid:swapping) {
-                case .done: continue
-                case .wait: complete = false
-                case .failed:
-                    Trace.log("stalled id=\(CFHash(w.ax)) elapsed=\(elapsed)")
-                    NSLog("pair stalled window=%lu actual=%@ target=%@", CFHash(w.ax),
-                          String(describing:f), String(describing:slot))
-                    completion(false)
-                    return
-                case .write(let step):
-                    complete = false
-                    requests.append((w,slot,step))
-                }
-            }
-            if complete || elapsed >= timeout {
-                if !complete { Trace.log("timeout elapsed=\(elapsed)"); NSLog("pair timeout") }
-                completion(complete)
-                return
-            }
-            for (w,slot,step) in requests {
-                func write(_ action: PlacementStep) -> AXError {
-                    switch action {
-                    case .move: return w.write(kAXPositionAttribute, .cgPoint, CGPoint(x:slot.x,y:slot.y))
-                    case .size: return w.write(kAXSizeAttribute, .cgSize, CGSize(width:slot.width,height:slot.height))
-                    }
-                }
-                let result = write(step)
-                transitions[w]?.didWrite(at:ProcessInfo.processInfo.systemUptime-start)
-                Trace.log("write id=\(CFHash(w.ax)) step=\(step) result=\(result.rawValue)")
-                if !swapping, result == .success, let frame = w.frame,
-                   let next = transitions[w]?.followUp(frame,target:slot,
-                       at:ProcessInfo.processInfo.systemUptime-start) {
-                    _ = write(next)
-                }
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16)) { check() }
+    private func refitSwap(_ a: Window, _ b: Window) -> Bool {
+        let n = spaces.current
+        let group = visibleTiles(in: n)
+        guard let i = group.firstIndex(of:a), let j = group.firstIndex(of:b),
+              let area = verified.area(n,ids:group), let before = verified.restored(n,[area],group) else { return false }
+        let cells = group.compactMap { slots[$0] }
+        guard cells.count == group.count else { return false }
+        let limits = group.indices.map { k -> Limit in
+            let known = measuredLimits[group[k]] ?? Limit(width:160,height:100)
+            return Limit(width:min(known.width,cells[k].width),height:min(known.height,cells[k].height))
         }
-        check()
+        guard let next = fittedSwap(cells,i,j,limits:limits,area:area),
+              next[i] != cells[j] || next[j] != cells[i],
+              let tree = SplitTree.read(next,in:area) else { return false }
+        let changed = group.indices.filter { next[$0] != cells[$0] }
+        guard changed.allSatisfy({ eligible(group[$0],tiledOnly:true) }) else { return false }
+        Trace.log("swap refit ws=\(n) from=\(i) to=\(j) targets=\(next)")
+        commitTiles(n,group:group,frames:before,targets:next,affected:changed,tree:tree,swap:(i,j))
+        return true
     }
 
     func swapPair(_ a: Window, _ first: Rect, _ b: Window, _ second: Rect) {
@@ -1357,14 +1296,18 @@ extension Windows {
         let slotA = slots[a]?.slotForSwap(actual:first) ?? first
         let slotB = slots[b]?.slotForSwap(actual:second) ?? second
         for (w,f) in [(a,first),(b,second)] {
-            var pid: pid_t = 0
-            AXUIElementGetPid(w.ax,&pid)
+            let pid = w.pid
             let app = NSRunningApplication(processIdentifier:pid)?.bundleIdentifier ?? "?"
             Trace.log("swap ws=\(spaces.current) id=\(CFHash(w.ax)) app=\(app) before=\(f)")
         }
         let targetA = slotB.swapTarget(previous:slotA,actual:first)
         let targetB = slotA.swapTarget(previous:slotB,actual:second)
-        fitPair([(a,targetA),(b,targetB)],swapping:true) { ok in
+        func exceeds(_ w: Window, _ target: Rect) -> Bool {
+            guard let limit = measuredLimits[w] else { return false }
+            return limit.width > target.width || limit.height > target.height
+        }
+        if (exceeds(a,slotB) || exceeds(b,slotA)) && refitSwap(a,b) { return }
+        settleFrames([(a,targetA),(b,targetB)],swapping:true) { ok in
             if ok, let newA = a.frame, let newB = b.frame,
                (targetA.filled(by:newA) || targetA.fitsGrid(newA)),
                (targetB.filled(by:newB) || targetB.fitsGrid(newB)),
@@ -1383,10 +1326,23 @@ extension Windows {
                 finish()
                 return
             }
+            // A successful AX write may still have been clamped. Only learn
+            // dimensions from settled windows at their requested destination.
+            var clamped = false
+            for (w,target) in [(a,slotB),(b,slotA)] {
+                guard let f = w.frame, f.x == target.x, f.y == target.y,
+                      f.width > target.width || f.height > target.height else { continue }
+                var limit = self.measuredLimits[w] ?? Limit(width:160,height:100)
+                if f.width > target.width { limit.width = f.width }
+                if f.height > target.height { limit.height = f.height }
+                self.measuredLimits[w] = limit
+                clamped = true
+            }
+            if clamped && !self.displayTransition && self.refitSwap(a,b) { return }
             Trace.log("rollback fit=\(ok) a=\(String(describing:a.frame)) b=\(String(describing:b.frame))")
             self.lastIssue = "Window size limits prevent this swap"
             NSLog("swap rejected actual=%@ / %@", String(describing:a.frame), String(describing:b.frame))
-            self.fitPair([(a,first),(b,second)]) { restored in
+            self.settleFrames([(a,first),(b,second)]) { restored in
                 Trace.log("restored=\(restored)")
                 if !restored {
                     self.lastIssue = "Choose Rescan and Tile to restore the layout"
@@ -1396,6 +1352,46 @@ extension Windows {
                 finish()
             }
         }
+    }
+
+    // Use logical tile edges, not app-specific grid rounding or title bars.
+    // Return false for incomplete layouts so ordinary navigation still works.
+    private func moveTile(_ source: Window, origin: Rect, toward direction: Direction) -> Bool {
+        let n = spaces.current
+        let group = visibleTiles(in: n)
+        guard let index = group.firstIndex(of:source), let area = verified.area(n,ids:group) else { return false }
+        let cells = group.compactMap { slots[$0] }
+        guard cells.count == group.count else { return false }
+        switch area.edgeMove(index,toward:direction,cells:cells) {
+        case .stay:
+            guard group.count == 3 else { return true }
+            let limits = group.map { measuredLimits[$0] ?? Limit(width:160,height:100) }
+            guard let (tree,targets) = adjusted.edgeToggle(n,ids:group,area:area,cells:cells,
+                      index:index,direction:direction,limits:limits),
+                  let before = verified.restored(n,[area],group),
+                  group.allSatisfy({ eligible($0,tiledOnly:true) }) else { return true }
+            Trace.log("edge toggle ws=\(n) index=\(index) direction=\(direction)")
+            commitTiles(n,group:group,frames:before,targets:targets,affected:Array(group.indices),
+                        tree:tree,edge:(index,direction,cells))
+        case .swap(let j):
+            let target = group[j]
+            guard eligible(target,tiledOnly:true), let frame = target.frame else { return false }
+            swapPair(source,origin,target,frame)
+        case .split:
+            guard let tree = adjusted.tree(n,ids:group) ?? SplitTree.read(cells,in:area),
+                  let changed = tree.movingToEdge(index,direction) else { return false }
+            let limits = group.map { measuredLimits[$0] ?? Limit(width:160,height:100) }
+            guard let targets = changed.proposed(in:area,limits:limits) else {
+                lastIssue = "Window size limits prevent this layout"
+                return true
+            }
+            let affected = group.indices.filter { cells[$0] != targets[$0] }
+            guard !affected.isEmpty, affected.allSatisfy({ eligible(group[$0],tiledOnly:true) }),
+                  let before = verified.restored(n,[area],group) else { return true }
+            Trace.log("edge split ws=\(n) direction=\(direction) index=\(index)")
+            commitTiles(n,group:group,frames:before,targets:targets,affected:affected,tree:changed)
+        }
+        return true
     }
 
     func navigate(from source: Window?, toward direction: Direction, moving: Bool) {
@@ -1426,6 +1422,7 @@ extension Windows {
             source.write(kAXPositionAttribute, .cgPoint, point)
             return
         }
+        if moving && moveTile(source,origin:origin,toward:direction) { return }
         let candidates = order.compactMap { w -> (Window, Rect)? in
             guard w != source, eligible(w, tiledOnly: moving), let rect = w.frame else { return nil }
             return (w, rect)

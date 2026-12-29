@@ -55,3 +55,42 @@ final class ResizeTests: XCTestCase {
         XCTAssertEqual(WakeIdentity.matches(old:f,new:Array(f.reversed())).map { $0.1 },[1,0])
     }
 }
+
+extension ResizeTests {
+    func testLoggedITermChromeSwap() throws {
+        let screen = Rect(0,57,2560,1607)
+        let cells = [Rect(0,57,1080,1607),Rect(1080,57,480,804),Rect(1080,861,480,803),
+                     Rect(1560,57,500,536),Rect(1560,593,500,536),Rect(1560,1129,500,535),
+                     Rect(2060,57,500,804),Rect(2060,861,500,803)]
+        var limits = Array(repeating:Limit(),count:8)
+        for i in 3...6 { limits[i].width = 500 }
+        let next = try XCTUnwrap(fittedSwap(cells,1,3,limits:limits,area:screen))
+        XCTAssertEqual(next[1],cells[3])
+        XCTAssertEqual(next[3],Rect(1060,57,500,804))
+        XCTAssertEqual(next[0],Rect(0,57,1060,1607))
+        XCTAssertEqual(next[2],Rect(1060,861,500,803))
+        XCTAssertEqual(next[4...],cells[4...])
+        XCTAssertEqual(next.reduce(0){ $0+$1.width*$1.height },screen.width*screen.height)
+        for (i,r) in next.enumerated() {
+            XCTAssertNil(r.screen(in:Array(next.prefix(i))))
+        }
+        var ordered = next
+        ordered.swapAt(1,3)
+        let tree = try XCTUnwrap(SplitTree.read(ordered,in:screen))
+        limits.swapAt(1,3)
+        XCTAssertEqual(tree.frames(in:screen,limits:limits),ordered)
+    }
+
+    func testSwapNeedsNoExtraChangesWhenItFits() {
+        let cells = area.tiles(3)
+        XCTAssertEqual(fittedSwap(cells,0,2,limits:Array(repeating:Limit(),count:3),area:area),
+                       [cells[2],cells[1],cells[0]])
+    }
+
+    func testSwapAdjustsHeightOrRejectsImpossibleLayout() throws {
+        let cells = [Rect(-1200,40,1200,300),Rect(-1200,340,1200,500)]
+        let next = try XCTUnwrap(fittedSwap(cells,0,1,limits:[Limit(height:300),Limit(height:320)],area:area))
+        XCTAssertEqual(next,[Rect(-1200,360,1200,480),Rect(-1200,40,1200,320)])
+        XCTAssertNil(fittedSwap(cells,0,1,limits:[Limit(height:400),Limit(height:450)],area:area))
+    }
+}
