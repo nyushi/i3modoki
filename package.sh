@@ -23,6 +23,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 )
 cp packaging/Info.plist "$app/Contents/Info.plist"
 cp .build/release/i3modoki "$app/Contents/MacOS/$name"
+strip -S "$app/Contents/MacOS/$name"
 plutil -lint "$app/Contents/Info.plist"
 for field in CFBundleName CFBundleDisplayName CFBundleExecutable; do
     test "$(plutil -extract "$field" raw "$app/Contents/Info.plist")" = i3modoki
