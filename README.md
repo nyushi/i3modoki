@@ -50,6 +50,7 @@ SwiftPM、macOS 13以降。外部ライブラリはありません。
 
 - sh check.sh test でテスト、sh check.sh build でデバッグビルド。
 - sh scripts/benchmark.sh で自動配置と分割再計算を最適化ビルドで計測します。出力は7回の中央値（ns/op）と結果のチェックサムです。実際のウィンドウ操作やAX通信は含みません。
+- 公開時は[リリース手順](docs/RELEASE.md)に従い、個人設定が混入しないよう毎回新しい出力先を使います。
 - sh package.sh で最適化ビルド、アイコン作成、アプリ組み立て、Apple Development署名、ZIP作成。署名候補が複数なら I3MODOKI_SIGN_IDENTITY で指定します。local-app/i3modoki.json がある場合は保持されます。
 - sh trial.sh --hide-apps は開発用。ログは logs/trial-run.log に追記します。
 - sh lab.sh で専用窓を使う試験を開始。待機中に python3 scripts/acceptance.py を実行すると連続試験を行います。通常版との同時使用は避けてください。
