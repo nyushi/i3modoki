@@ -258,15 +258,20 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
 
     func updateTitle(trusted: Bool = AXIsProcessTrusted()) {
         updateDisplayKey()
-        let numbers = windows.spaces.shown.map { n in
-            windows.spaces.shown.count > 1 && n == windows.spaces.current ? "[\(n)]" : String(n)
-        }.joined(separator:" ")
+        let numbers = windows.spaces.menuNumbers
         let title = !trusted ? "i3modoki Access Required" : restoring ? "i3modoki …" :
             windows.overviewActive ? "i3modoki Overview" : active ? "i3modoki \(numbers)" : "i3modoki Stopped"
         let issue = message ?? windows.lastIssue
         let label = title + (issue != nil || displayKeyFailed || registrationFailures > 0 ? " !" : "")
-        let tip = issue ?? (Bundle.main.infoDictionary?["CFBundleName"] as? String)
-        if status.button?.title != label { status.button?.title = label }
+        let tip = issue ?? (active && trusted ? windows.displaySummary : nil) ?? (Bundle.main.infoDictionary?["CFBundleName"] as? String)
+        if status.button?.title != label {
+            let text = NSMutableAttributedString(string: label)
+            let selected = (label as NSString).range(of: "[\(windows.spaces.current)]")
+            if selected.location != NSNotFound {
+                text.addAttribute(.font, value: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize), range: selected)
+            }
+            status.button?.attributedTitle = text
+        }
         if status.button?.toolTip != tip { status.button?.toolTip = tip }
     }
     @objc func showOverview() { overview?.open() }
@@ -297,12 +302,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
         events.beforeSwitch()
         let scanned = ProcessInfo.processInfo.systemUptime
         let alreadyShown = windows.spaces.visible(n)
-        let previous = windows.spaces.shown
+        let previous = windows.spaces
         windows.spaces.select(n)
-        Trace.log("select ws=\(n) displays=\(windows.spaces.displays) before=\(previous) after=\(windows.spaces.shown) index=\(windows.spaces.focusedIndex)")
+        Trace.log("select ws=\(n) displays=\(windows.spaces.displays) before=\(previous.shown) after=\(windows.spaces.shown) index=\(windows.spaces.focusedIndex)")
         updateTitle()
         if !alreadyShown { windows.apply(switching: true) }
         windows.returnFocus()
+        windows.indicateSwitch(from: previous)
         NSLog("switch workspace=%d scan_ms=%.1f dispatch_ms=%.1f pendingLayout=%d", n,
               (scanned-start)*1000, (ProcessInfo.processInfo.systemUptime-start)*1000,
               windows.arranging ? 1 : 0)

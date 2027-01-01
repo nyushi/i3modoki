@@ -113,3 +113,19 @@ public struct WakeIdentity {
         return result
     }
 }
+
+extension Spaces {
+    public var menuNumbers: String {
+        shown.map { shown.count > 1 && $0 == current ? "[\($0)]" : String($0) }
+            .joined(separator: " ")
+    }
+
+    public func indicatorIndices(after previous: Self, empty: Bool) -> [Int] {
+        guard displays == previous.displays else { return [] }
+        if current == previous.current {
+            // A display swap moves the current workspace without changing its number.
+            return shown.indices.filter { shown[$0] != previous.shown[$0] }
+        }
+        return empty || focusedIndex != previous.focusedIndex ? [focusedIndex] : []
+    }
+}

@@ -30,6 +30,26 @@ final class Windows {
         if ids.count == screens.count { spaces.connect(ids) }
     }
 
+    private let indicator = WorkspaceIndicator()
+
+    var displaySummary: String? {
+        let screens = screensInOrder
+        guard screens.count > 1, displayIDs(screens) == spaces.displays else { return nil }
+        return zip(screens, spaces.shown).map { screen, n in
+            "\(screen.localizedName)  ·  WS \(n)" + (spaces.current == n ? " ✓" : "")
+        }.joined(separator: "\n")
+    }
+
+    func indicateSwitch(from previous: Spaces<Window>) {
+        indicator.clear()
+        let screens = screensInOrder
+        guard displayIDs(screens) == spaces.displays, screens.count == spaces.shown.count else { return }
+        let empty = !order.contains { spaces.owner[$0] == spaces.current && modes[$0]?.showsEverywhere != true }
+        for i in spaces.indicatorIndices(after: previous, empty: empty) {
+            indicator.show(spaces.shown[i], on: screens[i])
+        }
+    }
+
     func syncFocus(clicked: Bool = false) {
         guard spaces.shown.count > 1, !overviewActive, !arranging, let w = focused else { return }
         if !clicked && emptySelection == spaces.current && spaces.owner[w] != spaces.current { return }
@@ -913,6 +933,7 @@ final class Windows {
         Trace.log("cycle ws=\(spaces.current) shown=\(spaces.shown)")
         apply(switching:true,rollback:previous)
         returnFocus()
+        indicateSwitch(from: previous)
     }
 
     // Correct only known windows. Do not scan, change WS ownership or learn

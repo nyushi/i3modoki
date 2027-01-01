@@ -154,3 +154,38 @@ extension DisplayTests {
         XCTAssertEqual(s.shown,[9,8,2])
     }
 }
+
+extension DisplayTests {
+    func testCrossDisplaySelectionKeepsLayoutAndHighlightsDestination() {
+        var s = Spaces<Int>()
+        s.connect([10,20,30])
+        s.select(2)
+        s.cycleDisplay()
+        s.cycleDisplay()
+        s.select(7)
+        let previous = s
+        XCTAssertEqual(s.menuNumbers, "[7] 8 2")
+        s.select(2)
+        XCTAssertEqual(s.menuNumbers, "7 8 [2]")
+        XCTAssertEqual(s.shown, previous.shown)
+        XCTAssertEqual(s.indicatorIndices(after: previous, empty: true), [2])
+        XCTAssertEqual(s.indicatorIndices(after: previous, empty: false), [2])
+        s.select(7)
+        s.select(3)
+        XCTAssertEqual(s.menuNumbers, "[3] 8 2")
+        XCTAssertEqual(s.indicatorIndices(after: previous, empty: false), [])
+        XCTAssertEqual(s.indicatorIndices(after: previous, empty: true), [0])
+    }
+
+    func testSwapHighlightsOnlyExchangedScreens() {
+        var s = Spaces<Int>()
+        XCTAssertEqual(s.menuNumbers, "1")
+        s.connect([10,20,30])
+        s.select(8)
+        let previous = s
+        s.cycleDisplay()
+        XCTAssertEqual(s.menuNumbers, "[8] 9 1")
+        XCTAssertEqual(s.indicatorIndices(after: previous, empty: false), [0,2])
+        XCTAssertEqual(s.indicatorIndices(after: s, empty: true), [])
+    }
+}
