@@ -120,13 +120,12 @@ extension Spaces {
             .joined(separator: " ")
     }
 
-    public func indicatorIndices(after previous: Self, empty: Bool) -> [Int] {
+    public func indicatorIndices(after previous: Self) -> [Int] {
         guard displays == previous.displays else { return [] }
-        if current == previous.current && shown == previous.shown { return [focusedIndex] }
-        if current == previous.current {
+        if current == previous.current && shown != previous.shown {
             // A display swap moves the current workspace without changing its number.
             return shown.indices.filter { shown[$0] != previous.shown[$0] }
         }
-        return empty || focusedIndex != previous.focusedIndex ? [focusedIndex] : []
+        return [focusedIndex]
     }
 }

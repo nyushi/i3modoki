@@ -155,6 +155,19 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
         _ = AXIsProcessTrustedWithOptions([key:true] as CFDictionary)
     }
 
+    private let restartKey = "restartSession.v1"
+    private var startedOnce = false
+
+    private func resumeOnce() -> Bool {
+        guard bundled, !startedOnce else { return false }
+        startedOnce = true
+        let defaults = UserDefaults.standard
+        guard let data = defaults.data(forKey: restartKey) else { return false }
+        defaults.removeObject(forKey: restartKey)
+        guard let session = try? PropertyListDecoder().decode(RestartSession.self, from: data) else { return false }
+        return windows.resumeAfterRestart(session)
+    }
+
     @objc func start() {
         guard !active, !restoring, AXIsProcessTrusted() else { updateTitle(); return }
         message = nil
@@ -180,7 +193,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
         }
         bindings.modified = bindings.primary | shiftKey
         windows.scan()
-        windows.syncFocus()
+        let resumed = resumeOnce()
+        if !resumed { windows.syncFocus() }
         windows.recoverTrial()
         active = true
         events.start()
@@ -188,6 +202,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
         install(bindings)
         if bundled || CommandLine.arguments.contains("--balance") {
             windows.apply()
+            if resumed { windows.returnFocus() }
         }
         updateTitle()
     }
@@ -226,6 +241,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if readyToQuit { return .terminateNow }
         if restoring { return .terminateCancel }
+        let original = restoreOnExit
+        restoreOnExit = false
         suspend()
         restoring = true
         updateTitle()
@@ -234,7 +251,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
                 DispatchQueue.main.asyncAfter(deadline:.now()+0.05,execute:restore)
                 return
             }
-            windows.restoreSession(original:restoreOnExit) { ok in
+            let snapshot = bundled && startedOnce && !original ? windows.restartSnapshot() : nil
+            windows.restoreSession(original:original) { ok in
                 if !ok {
                     let alert = NSAlert()
                     alert.messageText = "Some windows could not be restored"
@@ -247,6 +265,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
                         sender.reply(toApplicationShouldTerminate:false)
                         return
                     }
+                }
+                // Commit only after shutdown is confirmed. Cancelling must not
+                // leave a stale session for a subsequent launch.
+                if self.bundled && (self.startedOnce || original) {
+                    let data = snapshot.flatMap { try? PropertyListEncoder().encode($0) }
+                    UserDefaults.standard.set(data, forKey: self.restartKey)
                 }
                 self.readyToQuit = true
                 sender.reply(toApplicationShouldTerminate:true)

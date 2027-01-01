@@ -44,8 +44,7 @@ final class Windows {
         indicator.clear()
         let screens = screensInOrder
         guard displayIDs(screens) == spaces.displays, screens.count == spaces.shown.count else { return }
-        let empty = !order.contains { spaces.owner[$0] == spaces.current && modes[$0]?.showsEverywhere != true }
-        for i in spaces.indicatorIndices(after: previous, empty: empty) {
+        for i in spaces.indicatorIndices(after: previous) {
             indicator.show(spaces.shown[i], on: screens[i])
         }
     }
@@ -899,6 +898,39 @@ final class Windows {
     }
     private(set) var arranging = false
     private var unsafePairs = Set<Window>()
+
+    private static func restartKey(_ window: Window) -> RunningWindow? {
+        guard let app = NSRunningApplication(processIdentifier: window.pid),
+              !app.isTerminated, let launch = app.launchDate else { return nil }
+        return RunningWindow(window.pid, launch, CFHash(window.ax))
+    }
+
+    func restartSnapshot() -> RestartSession {
+        RestartSession(spaces: spaces, order: order, modes: modes, adjusted: adjusted, floatingFrame: { w in
+            guard let frame = w.frame else { return nil }
+            // A parked window's actual position is the concealment corner.
+            guard let p = saved[w] else { return frame }
+            return Rect(Int(p.x), Int(p.y), frame.width, frame.height)
+        }, key: Self.restartKey)
+    }
+
+    func resumeAfterRestart(_ session: RestartSession) -> Bool {
+        var floats = [Window:Rect]()
+        guard session.resume(spaces: &spaces, order: &order, modes: &modes, adjusted: &adjusted,
+                             restoreFloat: { floats[$0] = $1 }, key: Self.restartKey) else { return false }
+        let top = NSScreen.screens.first?.frame.maxY ?? 0
+        let areas = screensInOrder.map { screen -> Rect in
+            let f = screen.visibleFrame
+            return Rect(Int(f.minX), Int(top-f.maxY), Int(f.width), Int(f.height))
+        }
+        for (w, frame) in floats where w.available && w.canMove {
+            guard let current = w.frame, current != frame, frame.screen(in: areas) != nil else { continue }
+            baseline[w] = current
+            if w.canTile { w.place(frame) }
+            else { w.write(kAXPositionAttribute, .cgPoint, CGPoint(x: frame.x, y: frame.y)) }
+        }
+        return true
+    }
 
     func restoreSession(original: Bool, completion: @escaping (Bool) -> Void) {
         focusGeneration += 1

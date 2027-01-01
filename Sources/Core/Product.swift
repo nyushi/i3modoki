@@ -76,7 +76,7 @@ extension Rect {
     }
 }
 
-public struct WindowMode: Equatable {
+public struct WindowMode: Equatable, Codable {
     public var isFloating = false
     public var isGlobal = false
     public static let tiled = Self()

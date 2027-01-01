@@ -104,3 +104,35 @@ public struct Spaces<ID: Hashable> {
         owner[focus] = n
     }
 }
+
+// Keep the display mapping independent of the process-local AX handles.
+public struct DisplaySession: Codable {
+    fileprivate let displays: [UInt32]
+    fileprivate let shown: [Int]
+    fileprivate let current: Int
+    fileprivate let home: [Int:UInt32]
+    fileprivate let remembered: [UInt32:Int]
+}
+
+extension Spaces {
+    public var displaySession: DisplaySession {
+        DisplaySession(displays: displays, shown: shown, current: current, home: home, remembered: remembered)
+    }
+
+    public mutating func resume(_ state: DisplaySession) -> Bool {
+        let live = displays
+        guard !live.isEmpty, state.displays.count == state.shown.count,
+              Set(state.displays).count == state.displays.count,
+              Set(state.shown).count == state.shown.count,
+              state.shown.contains(state.current), state.shown.allSatisfy(workspaceNumbers.contains),
+              state.home.keys.allSatisfy(workspaceNumbers.contains),
+              state.remembered.values.allSatisfy(workspaceNumbers.contains) else { return false }
+        displays = state.displays
+        shown = state.shown
+        current = state.current
+        home = state.home
+        remembered = state.remembered
+        connect(live)
+        return true
+    }
+}

@@ -168,13 +168,11 @@ extension DisplayTests {
         s.select(2)
         XCTAssertEqual(s.menuNumbers, "7 8 [2]")
         XCTAssertEqual(s.shown, previous.shown)
-        XCTAssertEqual(s.indicatorIndices(after: previous, empty: true), [2])
-        XCTAssertEqual(s.indicatorIndices(after: previous, empty: false), [2])
+        XCTAssertEqual(s.indicatorIndices(after: previous), [2])
         s.select(7)
         s.select(3)
         XCTAssertEqual(s.menuNumbers, "[3] 8 2")
-        XCTAssertEqual(s.indicatorIndices(after: previous, empty: false), [])
-        XCTAssertEqual(s.indicatorIndices(after: previous, empty: true), [0])
+        XCTAssertEqual(s.indicatorIndices(after: previous), [0])
     }
 
     func testSwapHighlightsOnlyExchangedScreens() {
@@ -185,20 +183,31 @@ extension DisplayTests {
         let previous = s
         s.cycleDisplay()
         XCTAssertEqual(s.menuNumbers, "[8] 9 1")
-        XCTAssertEqual(s.indicatorIndices(after: previous, empty: false), [0,2])
+        XCTAssertEqual(s.indicatorIndices(after: previous), [0,2])
+    }
+
+    func testFirstSelectionOfOccupiedWorkspaceOnSameScreen() {
+        var s = Spaces<Int>()
+        s.connect([3,1])
+        s.register(100, initialWorkspace: 7)
+        s.select(6)
+        let previous = s
+        s.select(7)
+        XCTAssertEqual(s.shown, [7,9])
+        XCTAssertEqual(s.indicatorIndices(after: previous), [0])
     }
 
     func testReselectShowsOnlyCurrentScreenEvenWithWindows() {
         var s = Spaces<Int>()
         s.connect([10])
-        XCTAssertEqual(s.indicatorIndices(after: s, empty: false), [0])
+        XCTAssertEqual(s.indicatorIndices(after: s), [0])
         s.connect([10,20,30])
         s.select(8)
+        s.register(100)
         let previous = s
         for _ in 0..<3 {
             s.select(8)
-            XCTAssertEqual(s.indicatorIndices(after: previous, empty: true), [2])
-            XCTAssertEqual(s.indicatorIndices(after: previous, empty: false), [2])
+            XCTAssertEqual(s.indicatorIndices(after: previous), [2])
             XCTAssertEqual(s.shown, previous.shown)
         }
     }

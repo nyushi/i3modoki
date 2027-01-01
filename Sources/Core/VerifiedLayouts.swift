@@ -11,8 +11,8 @@ public struct VerifiedLayouts<ID: Equatable> {
     private var entries: [Int: Entry] = [:]
     public init() {}
 
-    public mutating func record(_ n: Int, _ screens: [Rect], _ ids: [ID], _ frames: [Rect]) {
-        entries[n] = Entry(screens: screens, ids: ids, frames: frames)
+    public mutating func record(_ n: Int, _ screens: [Rect], _ ids: [ID], _ frames: [Rect], tree: SplitTree? = nil) {
+        entries[n] = Entry(screens: screens, ids: ids, frames: frames, tree: tree)
     }
 
     public func matches(_ n: Int, _ screens: [Rect], _ ids: [ID], _ frames: [Rect]) -> Bool {
