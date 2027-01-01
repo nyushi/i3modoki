@@ -12,7 +12,8 @@ final class WindowStack {
         guard let pid = row[kCGWindowOwnerPID as String] as? Int32,
               let bounds = row[kCGWindowBounds as String] as? [String: Any],
               let f = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return nil }
-        return StackEntry(pid, Rect(Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)))
+        guard let frame = validatedWindowRect(Double(f.minX), Double(f.minY), Double(f.width), Double(f.height)) else { return nil }
+        return StackEntry(pid, frame)
     }
 
     func normalWindows() -> [StackEntry]? {

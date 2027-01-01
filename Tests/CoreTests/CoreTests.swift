@@ -3,6 +3,19 @@ import XCTest
 
 final class CoreTests: XCTestCase {
     let area = Rect(-3, 4, 9, 5)
+    func testExternalWindowGeometry() {
+        XCTAssertEqual(validatedWindowRect(-10.5, 20.4, 1024.8, 768.9), Rect(-10,20,1024,768))
+        for invalid in [Double.nan, .infinity, -.infinity, Double(Int.max), 1_000_001] {
+            XCTAssertFalse(validWindowCoordinate(invalid))
+            XCTAssertNil(validatedWindowRect(invalid,0,10,10))
+            XCTAssertNil(validatedWindowRect(0,invalid,10,10))
+            XCTAssertNil(validatedWindowRect(0,0,invalid,10))
+            XCTAssertNil(validatedWindowRect(0,0,10,invalid))
+        }
+        XCTAssertNil(validatedWindowRect(0,0,0,10))
+        XCTAssertNil(validatedWindowRect(0,0,10,-1))
+        XCTAssertNil(validatedWindowRect(0,0,0.5,10))
+    }
     func testEmptyAndSingle() {
         XCTAssertEqual(area.tiles(0), [])
         XCTAssertEqual(area.tiles(-1), [])

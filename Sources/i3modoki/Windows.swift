@@ -278,8 +278,11 @@ final class Windows {
             if let fixturePID, fixturePID != app.processIdentifier { continue }
             let root = AXUIElementCreateApplication(app.processIdentifier)
             AXUIElementSetMessagingTimeout(root, 0.3)
-            guard let list = readAX(root, kAXWindowsAttribute) as? [AXUIElement] else { continue }
-            let windows = list.map { Window(ax: $0, pid: app.processIdentifier) }
+            guard let list = readAX(root, kAXWindowsAttribute) as? [AnyObject] else { continue }
+            let windows = list.compactMap { item -> Window? in
+                guard CFGetTypeID(item) == AXUIElementGetTypeID() else { return nil }
+                return Window(ax: item as! AXUIElement, app: app)
+            }
             let listed = Set(windows)
             reported.formUnion(listed)
             if app.bundleIdentifier == "com.google.Chrome" {
@@ -321,11 +324,13 @@ final class Windows {
         order.removeAll { w in
             // A role query during app restoration can disagree with AXWindows.
             // Keep the existing assignment until the window disappears from it.
-            if reported.contains(w) { return false }
-            if awaitingTerminals.contains(w), ProcessInfo.processInfo.systemUptime < wakeEnds { return false }
-            if let only, !only.contains(w.pid) { return false }
-            var role: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(w.ax, kAXRoleAttribute as CFString, &role) == .invalidUIElement else { return false }
+            if !w.application.isTerminated {
+                if reported.contains(w) { return false }
+                if awaitingTerminals.contains(w), ProcessInfo.processInfo.systemUptime < wakeEnds { return false }
+                if let only, !only.contains(w.pid) { return false }
+                var role: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(w.ax, kAXRoleAttribute as CFString, &role) == .invalidUIElement else { return false }
+            }
             missing[w] = nil
             measuredLimits[w] = nil
             slots[w] = nil
@@ -345,7 +350,7 @@ final class Windows {
         guard let app = NSWorkspace.shared.frontmostApplication,
               let ax = readAX(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute),
               CFGetTypeID(ax) == AXUIElementGetTypeID() else { return nil }
-        return Window(ax: ax as! AXUIElement, pid: app.processIdentifier)
+        return Window(ax: ax as! AXUIElement, app: app)
     }
 
     var focusedMode: Mode { focused.flatMap { modes[$0] } ?? .tiled }
@@ -658,7 +663,7 @@ final class Windows {
 
     private func raisePrepared(_ globals: [Window], reason: String) {
         guard !globals.isEmpty else { return }
-        for w in globals {
+        for w in globals where w.liveApplication != nil {
             let result = AXUIElementPerformAction(w.ax,kAXRaiseAction as CFString)
             Trace.log("raise global id=\(CFHash(w.ax)) result=\(result.rawValue) reason=\(reason)")
         }
@@ -737,7 +742,11 @@ final class Windows {
         readAX(AXUIElementCreateApplication(pid), kAXHiddenAttribute) as? Bool
     }
 
-    private func setHidden(_ pid: pid_t, _ hidden: Bool) -> AXError {
+    private func setHidden(_ app: NSRunningApplication, _ hidden: Bool) -> AXError {
+        let pid = app.processIdentifier
+        guard !app.isTerminated,
+              let current = NSRunningApplication(processIdentifier: pid),
+              !current.isTerminated, current.launchDate == app.launchDate else { return .invalidUIElement }
         let result = AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid),
             kAXHiddenAttribute as CFString, hidden ? kCFBooleanTrue : kCFBooleanFalse)
         NSLog("visibility pid=%d hidden=%d result=%d", pid, hidden ? 1 : 0, result.rawValue)
@@ -748,7 +757,7 @@ final class Windows {
 
     private func reveal(_ pid: pid_t, attempt: Int = 0) -> Bool {
         guard let app = hiddenByUs[pid] else { return false }
-        if app.isTerminated {
+        if app.isTerminated || NSRunningApplication(processIdentifier: pid)?.launchDate != app.launchDate {
             hiddenByUs[pid] = nil
             revealing.remove(pid)
             return false
@@ -756,7 +765,7 @@ final class Windows {
         // A request can take effect even when its return value indicates failure.
         // Keep ownership until the application actually reports visible.
         revealing.insert(pid)
-        if setHidden(pid, false) != .success || attempt > 0 { _ = app.unhide() }
+        if setHidden(app, false) != .success || attempt > 0 { _ = app.unhide() }
         if isHidden(pid) == false {
             hiddenByUs[pid] = nil
             revealing.remove(pid)
@@ -812,9 +821,10 @@ final class Windows {
                 var retried = Set<pid_t>()
                 for w in outgoing {
                     let pid = w.pid
-                    guard let app = NSRunningApplication(processIdentifier:pid),
-                          !app.isTerminated, !app.isHidden, !retried.contains(pid) else { continue }
-                    let owned = self.hiddenByUs[pid]?.isTerminated == false && !self.revealing.contains(pid)
+                    guard let app = w.liveApplication,
+                          !app.isHidden, !retried.contains(pid) else { continue }
+                    let owned = self.hiddenByUs[pid]?.isTerminated == false &&
+                        self.hiddenByUs[pid]?.launchDate == app.launchDate && !self.revealing.contains(pid)
                     let canHide = owned && index == 0 && !self.chromePanels.contains(where: { $0.pid == pid }) && !self.order.contains { other in
                         other.pid == pid &&
                             (self.spaces.visible(self.spaces.owner[other]) || self.modes[other]?.showsEverywhere == true)
@@ -858,6 +868,7 @@ final class Windows {
         var returning = Set<Window>()
         var targets = Set<pid_t>()
         for (pid,group) in groups {
+            guard group.allSatisfy({ $0.liveApplication != nil }) else { continue }
             // Hiding the entire browser would also hide the unmanaged PiP.
             if chromePanels.contains(where: { $0.pid == pid }) { continue }
             // Decide from local state before asking any other process for AX attributes.
@@ -870,14 +881,18 @@ final class Windows {
             if reveal(pid) { returning.formUnion(groups[pid] ?? []) }
         }
         for pid in targets {
-            guard let app = NSRunningApplication(processIdentifier: pid), let group = groups[pid] else { continue }
+            guard let group = groups[pid], let app = group.first?.liveApplication,
+                  group.allSatisfy({ $0.liveApplication != nil }) else { continue }
             revealing.remove(pid)
+            if let old = hiddenByUs[pid], old.isTerminated || old.launchDate != app.launchDate {
+                hiddenByUs[pid] = nil
+            }
             switch hideDecision(hidden: isHidden(pid), owned: hiddenByUs[pid] != nil) {
             case .leaveHidden:
                 skip.formUnion(group)
             case .claimBeforeRequest:
                 hiddenByUs[pid] = app
-                let result = setHidden(pid, true)
+                let result = setHidden(app, true)
                 Trace.log("conceal app=\(app.bundleIdentifier ?? "?") shown=\(spaces.shown) result=\(result.rawValue)")
                 if result == .attributeUnsupported || result == .notImplemented {
                     hiddenByUs[pid] = nil
@@ -900,7 +915,7 @@ final class Windows {
     private var unsafePairs = Set<Window>()
 
     private static func restartKey(_ window: Window) -> RunningWindow? {
-        guard let app = NSRunningApplication(processIdentifier: window.pid),
+        guard let app = window.liveApplication,
               !app.isTerminated, let launch = app.launchDate else { return nil }
         return RunningWindow(window.pid, launch, CFHash(window.ax))
     }

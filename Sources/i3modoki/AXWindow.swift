@@ -10,14 +10,40 @@ func readAX(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
 
 struct Window: Hashable {
     let ax: AXUIElement
+    let application: NSRunningApplication
     let pid: pid_t
-    static func == (a: Window, b: Window) -> Bool { CFEqual(a.ax, b.ax) }
-    func hash(into h: inout Hasher) { h.combine(CFHash(ax)) }
+    private let launched: Date?
+
+    init?(ax: AXUIElement, app: NSRunningApplication) {
+        var owner: pid_t = 0
+        guard !app.isTerminated, AXUIElementGetPid(ax, &owner) == .success,
+              owner == app.processIdentifier else { return nil }
+        self.ax = ax
+        self.application = app
+        self.pid = owner
+        self.launched = app.launchDate
+    }
+
+    var liveApplication: NSRunningApplication? {
+        var owner: pid_t = 0
+        guard !application.isTerminated, AXUIElementGetPid(ax, &owner) == .success,
+              owner == pid,
+              let current = NSRunningApplication(processIdentifier: pid),
+              !current.isTerminated, current.launchDate == launched else { return nil }
+        return current
+    }
+
+    static func == (a: Window, b: Window) -> Bool {
+        a.pid == b.pid && a.launched == b.launched && CFEqual(a.ax, b.ax)
+    }
+    func hash(into h: inout Hasher) { h.combine(pid); h.combine(launched); h.combine(CFHash(ax)) }
 
     var position: CGPoint? {
         guard let v = readAX(ax, kAXPositionAttribute), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
         var point = CGPoint.zero
-        return AXValueGetValue(v as! AXValue, .cgPoint, &point) ? point : nil
+        guard AXValueGetValue(v as! AXValue, .cgPoint, &point),
+              validWindowCoordinate(Double(point.x)), validWindowCoordinate(Double(point.y)) else { return nil }
+        return point
     }
 
     @discardableResult
@@ -26,10 +52,12 @@ struct Window: Hashable {
     }
 
     func withAnimationSuppressed<T>(_ body: (Bool) -> T) -> T {
+        guard liveApplication != nil else { return body(false) }
         let app = AXUIElementCreateApplication(pid)
         let key = "AXEnhancedUserInterface"
         let initial = readAX(app,key) as? Bool
         return withEnhancedUIOff(initial, set: { enabled in
+            guard liveApplication != nil else { return false }
             let result = AXUIElementSetAttributeValue(app,key as CFString,
                 enabled ? kCFBooleanTrue : kCFBooleanFalse)
             Trace.log("enhancedUI pid=\(pid) set=\(enabled) result=\(result.rawValue)")
@@ -62,6 +90,7 @@ struct Window: Hashable {
     }
 
     private func rawWrite<T>(_ key: String, _ type: AXValueType, _ value: T) -> AXError {
+        guard liveApplication != nil else { return .invalidUIElement }
         var copy = value
         guard let encoded = withUnsafePointer(to: &copy, { AXValueCreate(type, $0) }) else { return .illegalArgument }
         let result = AXUIElementSetAttributeValue(ax, key as CFString, encoded)
@@ -72,7 +101,7 @@ struct Window: Hashable {
 
 extension Window {
     var hidden: Bool {
-        return NSRunningApplication(processIdentifier: pid)?.isHidden != false
+        return liveApplication?.isHidden != false
     }
 
     var canMove: Bool {
@@ -94,7 +123,7 @@ extension Window {
     }
 
     var available: Bool {
-        readAX(ax, kAXMinimizedAttribute) as? Bool == false &&
+        liveApplication != nil && readAX(ax, kAXMinimizedAttribute) as? Bool == false &&
         readAX(ax, "AXFullScreen") as? Bool != true
     }
 
@@ -107,22 +136,20 @@ extension Window {
             var origin = CGPoint.zero
             var dimensions = CGSize.zero
             if AXValueGetValue(pair[0] as! AXValue, .cgPoint, &origin),
-               AXValueGetValue(pair[1] as! AXValue, .cgSize, &dimensions),
-               dimensions.width > 0, dimensions.height > 0 {
-                return Rect(Int(origin.x), Int(origin.y), Int(dimensions.width), Int(dimensions.height))
+               AXValueGetValue(pair[1] as! AXValue, .cgSize, &dimensions) {
+                return validatedWindowRect(Double(origin.x), Double(origin.y), Double(dimensions.width), Double(dimensions.height))
             }
         }
         // Some applications only implement individual attribute reads.
         guard let p = position, let value = readAX(ax, kAXSizeAttribute),
               CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
         var size = CGSize.zero
-        guard AXValueGetValue(value as! AXValue, .cgSize, &size),
-              size.width > 0, size.height > 0 else { return nil }
-        return Rect(Int(p.x), Int(p.y), Int(size.width), Int(size.height))
+        guard AXValueGetValue(value as! AXValue, .cgSize, &size) else { return nil }
+        return validatedWindowRect(Double(p.x), Double(p.y), Double(size.width), Double(size.height))
     }
 
     func focus() {
-        guard let app = NSRunningApplication(processIdentifier: pid) else { return }
+        guard let app = liveApplication else { return }
         let activated = app.activate(options: [.activateIgnoringOtherApps])
         let result = AXUIElementSetAttributeValue(ax, kAXMainAttribute as CFString, kCFBooleanTrue)
         let raised = AXUIElementPerformAction(ax, kAXRaiseAction as CFString)

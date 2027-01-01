@@ -22,6 +22,19 @@ public struct Rect: Equatable, Codable {
     }
 }
 
+// AX providers are external processes. Validate before any narrowing conversion
+// or layout arithmetic; a million points is well outside normal display bounds.
+public func validWindowCoordinate(_ value: Double) -> Bool {
+    value.isFinite && (-1_000_000...1_000_000).contains(value)
+}
+
+public func validatedWindowRect(_ x: Double, _ y: Double, _ width: Double, _ height: Double) -> Rect? {
+    guard validWindowCoordinate(x), validWindowCoordinate(y),
+          width.isFinite, height.isFinite,
+          (1...1_000_000).contains(width), (1...1_000_000).contains(height) else { return nil }
+    return Rect(Int(x), Int(y), Int(width), Int(height))
+}
+
 public let workspaceNumbers = 0...9
 
 public struct Spaces<ID: Hashable> {
