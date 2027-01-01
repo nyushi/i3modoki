@@ -30,7 +30,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
     private var active = false
     private var restoring = false
     private var readyToQuit = false
-    private var startWhenTrusted = false
+    private var accessibilityStart = AccessibilityStartState()
+    @MainActor private lazy var accessibilityPermission = AccessibilityPermissionWindow(
+        appName:"i3modoki",
+        purpose:"ウィンドウを整列し、ワークスペースを切り替えるために必要です。")
     private var monitor: Timer?
     private var handler: EventHandlerRef?
     private var registrationFailures = 0
@@ -66,21 +69,22 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
         monitor = Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in
             guard let self else { return }
             let trusted = AXIsProcessTrusted()
-            if !trusted && self.active {
+            switch self.accessibilityStart.permissionChanged(trusted:trusted,active:self.active) {
+            case .suspendAndRequest:
                 self.suspend()
-                self.startWhenTrusted = true
-            } else if trusted && self.startWhenTrusted {
-                self.startWhenTrusted = false
-                self.start()
+                if self.bundled { self.showAccessibilityPermission() }
+            case .start: self.start()
+            case .none, .request: break
             }
             self.updateTitle(trusted: trusted)
         }
         updateTitle()
         if !bundled { start(); return }
         let options = try? Settings.load(Data(contentsOf:settingsURL))
-        if options?.startOnLaunch ?? true {
-            if AXIsProcessTrusted() { start() }
-            else { startWhenTrusted = true }
+        switch accessibilityStart.launch(autoStart:options?.startOnLaunch ?? true,trusted:AXIsProcessTrusted()) {
+        case .start: start()
+        case .request: showAccessibilityPermission()
+        case .none, .suspendAndRequest: break
         }
     }
 
@@ -109,11 +113,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
         if displayKeyFailed { _ = item("Could not register ⌥Tab") }
         if registrationFailures > 0 { _ = item("Shortcuts unavailable  ·  \(registrationFailures)") }
         menu.addItem(.separator())
-        if !AXIsProcessTrusted() {
-            _ = item("Request Accessibility Access…",#selector(requestPermission))
-        } else if !active {
+        _ = item("アクセシビリティの許可…",#selector(requestPermission))
+        let trusted = AXIsProcessTrusted()
+        if trusted && !active {
             _ = item("Start Tiling",#selector(start))
-        } else {
+        } else if trusted {
             let ws = NSMenu()
             let send = NSMenu()
             for n in Array(workspaceNumbers.dropFirst()) + [0] {
@@ -150,9 +154,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
     @objc func showSettings() { NSWorkspace.shared.activateFileViewerSelecting([settingsURL]) }
     @objc func selectItem(_ sender:NSMenuItem) { selectWorkspace(sender.tag) }
     @objc func sendItem(_ sender:NSMenuItem) { sendWindow(sender.tag) }
-    @objc func requestPermission() {
-        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        _ = AXIsProcessTrustedWithOptions([key:true] as CFDictionary)
+    @objc func requestPermission() { showAccessibilityPermission() }
+    private func showAccessibilityPermission() {
+        // All current call sites are AppKit delegate/menu callbacks or the main
+        // run-loop monitor. Keep the common window isolated from the AX engine.
+        MainActor.assumeIsolated { accessibilityPermission.show() }
     }
 
     private let restartKey = "restartSession.v1"
@@ -228,6 +234,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
 
     private var restoreOnExit = false
     @objc func pause() {
+        accessibilityStart.stop()
         suspend()
         restoring = true
         updateTitle()
@@ -243,6 +250,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
         if restoring { return .terminateCancel }
         let original = restoreOnExit
         restoreOnExit = false
+        accessibilityStart.stop()
         suspend()
         restoring = true
         updateTitle()

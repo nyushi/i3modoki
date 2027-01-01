@@ -10,6 +10,32 @@ final class ProductTests: XCTestCase {
         XCTAssertEqual(versionLabel(nil), "dev")
     }
 
+    func testAccessibilityStartupAndPermissionTransitions() {
+        var state = AccessibilityStartState()
+        XCTAssertEqual(state.launch(autoStart:true,trusted:false), .request)
+        XCTAssertTrue(state.startWhenTrusted)
+        XCTAssertEqual(state.permissionChanged(trusted:false,active:false), .none)
+        XCTAssertEqual(state.permissionChanged(trusted:true,active:false), .start)
+        XCTAssertFalse(state.startWhenTrusted)
+        XCTAssertEqual(state.permissionChanged(trusted:true,active:true), .none)
+        XCTAssertEqual(state.permissionChanged(trusted:false,active:true), .suspendAndRequest)
+        XCTAssertEqual(state.permissionChanged(trusted:false,active:false), .none)
+        XCTAssertEqual(state.permissionChanged(trusted:true,active:false), .start)
+        XCTAssertEqual(state.launch(autoStart:true,trusted:true), .start)
+    }
+
+    func testAccessibilityDoesNotStartWhenPausedOrDisabled() {
+        var state = AccessibilityStartState()
+        XCTAssertEqual(state.launch(autoStart:false,trusted:false), .none)
+        XCTAssertEqual(state.permissionChanged(trusted:true,active:false), .none)
+        XCTAssertEqual(state.permissionChanged(trusted:false,active:false), .none)
+        XCTAssertEqual(state.launch(autoStart:true,trusted:false), .request)
+        state.stop()
+        XCTAssertFalse(state.startWhenTrusted)
+        XCTAssertEqual(state.permissionChanged(trusted:true,active:false), .none)
+        XCTAssertEqual(state.launch(autoStart:false,trusted:true), .none)
+    }
+
     func testSettings() throws {
         let settings = try Settings.load(Data("{}".utf8))
         XCTAssertTrue(settings.hideApps)

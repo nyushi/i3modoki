@@ -6,6 +6,34 @@ public func versionLabel(_ info: [String: Any]?) -> String {
     return "\(version) (\(build))"
 }
 
+// Independent of the permission UI: merely viewing or granting permission
+// must not restart tiling if startup was disabled or the user paused it.
+public struct AccessibilityStartState {
+    public enum Action: Equatable { case none, start, request, suspendAndRequest }
+    public private(set) var startWhenTrusted = false
+    public init() {}
+
+    public mutating func launch(autoStart: Bool, trusted: Bool) -> Action {
+        startWhenTrusted = autoStart && !trusted
+        guard autoStart else { return .none }
+        return trusted ? .start : .request
+    }
+
+    public mutating func permissionChanged(trusted: Bool, active: Bool) -> Action {
+        if !trusted && active {
+            startWhenTrusted = true
+            return .suspendAndRequest
+        }
+        if trusted && startWhenTrusted {
+            startWhenTrusted = false
+            return .start
+        }
+        return .none
+    }
+
+    public mutating func stop() { startWhenTrusted = false }
+}
+
 public struct Settings: Codable {
     public enum Modifier: String, Codable { case command, option, control, commandOption }
     public var modifier: Modifier = .command

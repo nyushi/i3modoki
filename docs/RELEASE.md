@@ -14,7 +14,7 @@
 
 [package.sh](../package.sh) は既存の設定を保持し、旧名の設定も引き継ぎます。さらに ZIP は出力先の親に作成されます。設定や過去の ZIP の内容が混ざらないよう、親ディレクトリから毎回新しく作ります。
 
-現在は Apple Development 署名で、未公証です。署名に使う証明書の有効期限をローカルで確認します。候補が複数なら `I3MODOKI_SIGN_IDENTITY` をローカル環境で指定します。値やキーチェーンの出力を文書やリリースノートに貼り付けないでください。
+現在は Apple Development 署名で、未公証です。配布ビルドは `--release` を必須とし、本人の有効な証明書の SHA-1 フィンガープリントを、Git 管理外の `.local/signing-identity` に1行で保持します（証明書を変更する場合は本人が確認した値で更新）。署名候補が複数でも他の証明書やアドホック署名に切り替えず、固定した証明書が利用できないとビルドを中止します。実際の署名証明書との一致をアプリ本体と展開後の ZIP の両方で検証します。値・秘密鍵・キーチェーンの出力を文書やリリースノートに貼り付けないでください。証明書は署名済みアプリに含まれ、署名者の情報が確認可能になります。
 
 以下は同じシェルで順に実行します。失敗したら原因を確認し、以降の公開作業を止めます。
 
@@ -26,7 +26,7 @@ tag="v$version"
 work=$(mktemp -d "$PWD/.local/release.XXXXXX")
 asset="i3modoki-$version-macOS-arm64.zip"
 archive="$work/$asset"
-I3MODOKI_OUT="$work/app" sh package.sh
+I3MODOKI_OUT="$work/app" sh package.sh --release
 ```
 
 変更に応じて [実機テスト](../README.md#実機テストモード) も行います。ログイン時の起動など、システム設定を変更する試験は自動テストと分け、実施できなかった項目を記録します。
@@ -37,7 +37,7 @@ I3MODOKI_OUT="$work/app" sh package.sh
 unzip -Z1 "$archive"
 unzip -q "$archive" -d "$work/check"
 app="$work/check/i3modoki.app"
-codesign --verify --strict --verbose=2 "$app"
+codesign --verify --deep --strict --verbose=2 "$app"
 plutil -lint "$app/Contents/Info.plist"
 cmp packaging/Info.plist "$app/Contents/Info.plist"
 cmp packaging/i3modoki.json "$work/check/i3modoki.json"

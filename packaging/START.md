@@ -1,10 +1,10 @@
-# i3modoki 1.0.11
+# i3modoki 1.0.12
 
 ## はじめに
 
 1. 起動中の旧版とAeroSpaceを終了します。
 2. 展開したフォルダ内の i3modoki.app を開きます。許可済みならそのまま配置を開始します。
-3. 「i3modoki Access Required」が出たら「Request Accessibility Access…」を選び、システム設定でi3modokiを許可します。
+3. 許可が必要なときは「アクセシビリティの許可」ウィンドウが表示されます。「アクセシビリティ設定を開く」からアクセシビリティでi3modokiをオンにしてください。許可状態は自動確認されます。案内はメニューの「アクセシビリティの許可…」で再表示できます。
 4. 起動時の自動配置を止めるには i3modoki.json に "startOnLaunch": false を追加します。手動で開始する場合は「Start Tiling」を選びます。
 
 ## アップデート時の配置の引き継ぎ
