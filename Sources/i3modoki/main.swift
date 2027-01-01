@@ -33,7 +33,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
     private var accessibilityStart = AccessibilityStartState()
     @MainActor private lazy var accessibilityPermission = AccessibilityPermissionWindow(
         appName:"i3modoki",
-        purpose:"ウィンドウを整列し、ワークスペースを切り替えるために必要です。")
+        purpose:"Required to tile windows and switch workspaces.")
     private var monitor: Timer?
     private var handler: EventHandlerRef?
     private var registrationFailures = 0
@@ -108,12 +108,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
         }
         let version = versionLabel(Bundle.main.infoDictionary)
         let name = Bundle.main.object(forInfoDictionaryKey:"CFBundleName") as? String ?? "i3modoki"
-        _ = item("\(name)   \(version)   ·   " + (restoring ? "Restoring" : active ? "Running" : "Stopped"))
+        _ = item("\(name) \(version) · " + (restoring ? "Restoring" : active ? "Running" : "Stopped"))
         if let issue = message ?? windows.lastIssue { _ = item(issue) }
         if displayKeyFailed { _ = item("Could not register ⌥Tab") }
-        if registrationFailures > 0 { _ = item("Shortcuts unavailable  ·  \(registrationFailures)") }
+        if registrationFailures > 0 { _ = item("Shortcuts unavailable · \(registrationFailures)") }
         menu.addItem(.separator())
-        _ = item("アクセシビリティの許可…",#selector(requestPermission))
+        _ = item("Accessibility…",#selector(requestPermission))
         let trusted = AXIsProcessTrusted()
         if trusted && !active {
             _ = item("Start Tiling",#selector(start))
@@ -122,7 +122,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
             let send = NSMenu()
             for n in Array(workspaceNumbers.dropFirst()) + [0] {
                 for (sub,action) in [(ws,#selector(selectItem(_:))),(send,#selector(sendItem(_:)))] {
-                    let entry = sub.addItem(withTitle:"\(n)    ·    \(windows.counts(n)) \(windows.counts(n) == 1 ? "window" : "windows")",action:action,keyEquivalent:"")
+                    let entry = sub.addItem(withTitle:"\(n) · \(windows.counts(n)) \(windows.counts(n) == 1 ? "window" : "windows")",action:action,keyEquivalent:"")
                     entry.target = self
                     entry.tag = n
                     if windows.spaces.current == n { entry.state = .on }
@@ -291,11 +291,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
     func updateTitle(trusted: Bool = AXIsProcessTrusted()) {
         updateDisplayKey()
         let numbers = windows.spaces.menuNumbers
-        let title = !trusted ? "i3modoki Access Required" : restoring ? "i3modoki …" :
+        let title = !trusted ? "i3modoki · Setup" : restoring ? "i3modoki …" :
             windows.overviewActive ? "i3modoki Overview" : active ? "i3modoki \(numbers)" : "i3modoki Stopped"
         let issue = message ?? windows.lastIssue
         let label = title + (issue != nil || displayKeyFailed || registrationFailures > 0 ? " !" : "")
-        let tip = issue ?? (active && trusted ? windows.displaySummary : nil) ?? (Bundle.main.infoDictionary?["CFBundleName"] as? String)
+        let tip = issue ?? (!trusted ? "Accessibility access required" : nil) ?? (active && trusted ? windows.displaySummary : nil) ?? (Bundle.main.infoDictionary?["CFBundleName"] as? String)
         if status.button?.title != label {
             let text = NSMutableAttributedString(string: label)
             let selected = (label as NSString).range(of: "[\(windows.spaces.current)]")
