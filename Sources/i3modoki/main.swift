@@ -65,6 +65,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
         let menu = NSMenu()
         menu.delegate = self
         status.menu = menu
+        status.button?.image = MenuBarAppearance.icon()
+        status.button?.imagePosition = .imageLeading
         windows.onIdle = { [weak self] in self?.idle() }
         monitor = Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in
             guard let self else { return }
@@ -290,21 +292,21 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
 
     func updateTitle(trusted: Bool = AXIsProcessTrusted()) {
         updateDisplayKey()
-        let numbers = windows.spaces.menuNumbers
-        let title = !trusted ? "i3modoki · Setup" : restoring ? "i3modoki …" :
-            windows.overviewActive ? "i3modoki Overview" : active ? "i3modoki \(numbers)" : "i3modoki Stopped"
         let issue = message ?? windows.lastIssue
-        let label = title + (issue != nil || displayKeyFailed || registrationFailures > 0 ? " !" : "")
+        let presentation = MenuBarStatus(trusted: trusted, restoring: restoring,
+            overview: windows.overviewActive, active: active, workspaceNumbers: windows.spaces.menuNumbers,
+            warning: issue != nil || displayKeyFailed || registrationFailures > 0)
         let tip = issue ?? (!trusted ? "Accessibility access required" : nil) ?? (active && trusted ? windows.displaySummary : nil) ?? (Bundle.main.infoDictionary?["CFBundleName"] as? String)
-        if status.button?.title != label {
-            let text = NSMutableAttributedString(string: label)
-            let selected = (label as NSString).range(of: "[\(windows.spaces.current)]")
-            if selected.location != NSNotFound {
-                text.addAttribute(.font, value: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize), range: selected)
+        if let button = status.button {
+            let title = MenuBarAppearance.title(presentation, current: windows.spaces.current,
+                                                 hasIcon: button.image != nil)
+            if button.attributedTitle != title { button.attributedTitle = title }
+            if button.toolTip != tip { button.toolTip = tip }
+            if button.accessibilityLabel() != presentation.accessibilityLabel {
+                button.setAccessibilityLabel(presentation.accessibilityLabel)
             }
-            status.button?.attributedTitle = text
+            if button.accessibilityHelp() != tip { button.setAccessibilityHelp(tip) }
         }
-        if status.button?.toolTip != tip { status.button?.toolTip = tip }
     }
     @objc func showOverview() { overview?.open() }
     @objc func cycleDisplay() {
