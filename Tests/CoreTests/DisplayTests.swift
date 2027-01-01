@@ -186,6 +186,20 @@ extension DisplayTests {
         s.cycleDisplay()
         XCTAssertEqual(s.menuNumbers, "[8] 9 1")
         XCTAssertEqual(s.indicatorIndices(after: previous, empty: false), [0,2])
-        XCTAssertEqual(s.indicatorIndices(after: s, empty: true), [])
+    }
+
+    func testReselectShowsOnlyCurrentScreenEvenWithWindows() {
+        var s = Spaces<Int>()
+        s.connect([10])
+        XCTAssertEqual(s.indicatorIndices(after: s, empty: false), [0])
+        s.connect([10,20,30])
+        s.select(8)
+        let previous = s
+        for _ in 0..<3 {
+            s.select(8)
+            XCTAssertEqual(s.indicatorIndices(after: previous, empty: true), [2])
+            XCTAssertEqual(s.indicatorIndices(after: previous, empty: false), [2])
+            XCTAssertEqual(s.shown, previous.shown)
+        }
     }
 }

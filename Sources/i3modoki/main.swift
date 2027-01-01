@@ -296,7 +296,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
 
     private func selectWorkspace(_ n: Int) {
         windows.syncFocus()
-        guard n != windows.spaces.current else { return }
+        if n == windows.spaces.current {
+            windows.indicateSwitch(from: windows.spaces)
+            return
+        }
         windows.rememberFocus()
         let start = ProcessInfo.processInfo.systemUptime
         events.beforeSwitch()
