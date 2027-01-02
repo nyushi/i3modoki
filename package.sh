@@ -70,7 +70,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 (
     export HOME="$PWD/.local" CFFIXED_USER_HOME="$PWD/.local" TMPDIR="$PWD/.local/tmp" CLANG_MODULE_CACHE_PATH="$PWD/.local/modules" SWIFTPM_MODULECACHE_OVERRIDE="$PWD/.local/modules"
     swift build -c release --disable-sandbox --cache-path "$HOME/cache" --config-path "$HOME/config" --security-path "$HOME/security"
-    swift packaging/Icon.swift "$app/Contents/Resources/i3modoki.icns"
+    cp packaging/i3modoki.icns "$app/Contents/Resources/i3modoki.icns"
 )
 cp packaging/Info.plist "$app/Contents/Info.plist"
 cp .build/release/i3modoki "$app/Contents/MacOS/$name"
