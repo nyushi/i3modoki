@@ -8,6 +8,8 @@ final class Overview {
     private var state = OverviewState()
     private var timer: Timer?
     private var probing = false
+    private var sleeping = false
+    private var polling = OverviewPollingPolicy(at: ProcessInfo.processInfo.systemUptime)
     private var generation = 0
     private var hosts = [NSRunningApplication]()
     private var nextRefresh = 0.0
@@ -17,10 +19,38 @@ final class Overview {
     init(_ wm: Windows, changed: @escaping () -> Void) {
         self.wm = wm
         self.changed = changed
-        timer = Timer.scheduledTimer(withTimeInterval:0.15,repeats:true) { [weak self] _ in self?.poll() }
+        schedulePoll()
     }
 
     deinit { timer?.invalidate() }
+
+    private func schedulePoll() {
+        timer?.invalidate()
+        timer = nil
+        guard let delay = polling.delay(at:ProcessInfo.processInfo.systemUptime,active:active,sleeping:sleeping) else { return }
+        timer = Timer.scheduledTimer(withTimeInterval:delay,repeats:false) { [weak self] _ in
+            guard let self else { return }
+            self.poll()
+            self.schedulePoll()
+        }
+        timer?.tolerance = delay == 0.15 ? 0.01 : 0.03
+    }
+
+    func noteActivity() {
+        polling.activity(at:ProcessInfo.processInfo.systemUptime)
+        // A burst must move the next probe earlier, not postpone it on every event.
+        if !sleeping, let timer, timer.fireDate.timeIntervalSinceNow > 0.15 {
+            timer.fireDate = Date(timeIntervalSinceNow:0.15)
+        }
+    }
+
+    func setSleeping(_ value: Bool) {
+        guard sleeping != value else { return }
+        sleeping = value
+        generation += 1 // Ignore any probe started before display sleep/wake.
+        if !value { noteActivity() }
+        schedulePoll()
+    }
 
     private static func detect(_ ids: [pid_t]) -> Bool? {
         var readAny = false
@@ -47,7 +77,7 @@ final class Overview {
     }
 
     private func poll() {
-        guard !probing, !wm.arranging else { return }
+        guard !sleeping, !probing, !wm.arranging else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if now >= nextRefresh || hosts.contains(where: { $0.isTerminated }) {
             nextRefresh = now + 10
@@ -64,7 +94,7 @@ final class Overview {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.probing = false
-                if token == self.generation && !self.wm.arranging { self.update(result) }
+                if token == self.generation && !self.sleeping && !self.wm.arranging { self.update(result) }
             }
         }
     }
@@ -72,6 +102,7 @@ final class Overview {
     func open() {
         guard !active, !wm.arranging else { return }
         generation += 1
+        noteActivity()
         update(nil,requested:true)
         let url = URL(fileURLWithPath:"/System/Applications/Mission Control.app")
         NSWorkspace.shared.openApplication(at:url,configuration:.init()) { _,error in

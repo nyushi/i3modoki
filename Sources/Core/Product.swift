@@ -89,6 +89,7 @@ public struct FocusHistory<ID:Equatable> {
     private var recent: [Int:ID] = [:]
     public init() {}
     public mutating func remember(_ id: ID,on n: Int) { recent[n] = id }
+    public mutating func forget(_ id: ID) { for n in Array(recent.keys) where recent[n] == id { recent[n] = nil } }
     public func pick(on n: Int,among ids: [ID]) -> ID? {
         if let id = recent[n], ids.contains(id) { return id }
         return ids.first

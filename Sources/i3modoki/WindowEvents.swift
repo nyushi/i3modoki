@@ -7,6 +7,15 @@ final class WindowEvents {
     private let wm: Windows
     private let fixture: pid_t?
     private var observers = [pid_t:AXObserver]()
+    private var observedApps = [pid_t:NSRunningApplication]()
+    var onActivity: (() -> Void)?
+    var onDisplaySleep: ((Bool) -> Void)?
+    private var activityUntil = 0.0
+    private var lastAudit = -Double.infinity
+    private var lastHiddenAudit = -Double.infinity
+    private var lastReconcile = -Double.infinity
+    private var hiddenCursor = HiddenAuditCursor()
+    private var displayPollStarted = 0.0
     private var tokens = [NSObjectProtocol]()
     private var dirty = Set<pid_t>()
     private struct Screen: Equatable {
@@ -39,7 +48,7 @@ final class WindowEvents {
             self.wm.raiseGlobalFloats()
             self.retry?.cancel()
             let check = DispatchWorkItem { [weak self] in
-                guard let self, !self.wm.overviewActive, NSEvent.pressedMouseButtons == 0 else { return }
+                guard let self, !self.recovering, !self.wm.overviewActive, NSEvent.pressedMouseButtons == 0 else { return }
                 self.lastRaise = ProcessInfo.processInfo.systemUptime
                 self.wm.raiseGlobalFloats()
             }
@@ -51,20 +60,28 @@ final class WindowEvents {
     private var stackAudit: Timer?
     private var audit: Timer?
     private var pending: DispatchWorkItem?
+    private var pendingDelayed = false
 
     init(_ wm: Windows, fixture: pid_t? = nil) {
         self.wm = wm
         self.fixture = fixture
     }
 
+    func noteActivity() {
+        activityUntil = ProcessInfo.processInfo.systemUptime + 3
+        onActivity?()
+    }
+
     func start() {
         guard AXIsProcessTrusted() else { return }
+        noteActivity()
         if let fixture { attach(fixture); return }
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching:[.leftMouseDown,.leftMouseDragged,.leftMouseUp]) { [weak self] event in
             guard let self else { return }
             guard !self.recovering, !self.wm.overviewActive else { self.drag = nil; return }
             switch event.type {
             case .leftMouseDown:
+                self.noteActivity()
                 self.dragged = false
                 self.drag = event.cgEvent.flatMap { self.wm.beginDrag(at:$0.location) }
             case .leftMouseDragged:
@@ -73,7 +90,7 @@ final class WindowEvents {
                 self.wm.updateDrag(drag,at:point)
             case .leftMouseUp:
                 if !self.dragged { self.wm.syncFocus(clicked:true) }
-                defer { self.drag = nil; self.dragged = false; self.requestRaise() }
+                defer { self.drag = nil; self.dragged = false; self.noteActivity(); self.requestRaise(); self.flushSoon() }
                 guard self.dragged, let drag = self.drag, let point = event.cgEvent?.location else {
                     self.wm.cancelPreview()
                     return
@@ -83,16 +100,17 @@ final class WindowEvents {
             }
         }
         stackAudit = Timer.scheduledTimer(withTimeInterval:0.5,repeats:true) { [weak self] _ in
-            guard let self, !self.recovering else { return }
+            guard let self, !self.recovering, self.wm.hasGlobalFloats else { return }
+            // Preserve the existing fallback latency when global floats are in use.
             self.wm.checkGlobalStack()
         }
-        // Some apps omit AX destroy notifications. Check only managed apps.
+        stackAudit?.tolerance = 0.03
+        // AX notifications still drive the normal 80ms path. Audit missed notifications
+        // even in hidden workspaces, but back off when the desktop is idle.
         audit = Timer.scheduledTimer(withTimeInterval:1.5,repeats:true) { [weak self] _ in
-            guard let self, !self.recovering, !self.wm.arranging, !self.wm.overviewActive, self.pending == nil else { return }
-            for w in self.wm.order where self.wm.spaces.visible(self.wm.spaces.owner[w]) {
-                self.schedule(w.pid)
-            }
+            self?.auditManagedApps()
         }
+        audit?.tolerance = 0.1
         NotificationCenter.default.addObserver(self,selector:#selector(displayChanged),
             name:NSApplication.didChangeScreenParametersNotification,object:nil)
         let nc = NSWorkspace.shared.notificationCenter
@@ -103,6 +121,8 @@ final class WindowEvents {
                 Trace.log("display event=\(note.name.rawValue) shown=\(self.wm.spaces.shown)")
                 if note.name == NSWorkspace.willSleepNotification || note.name == NSWorkspace.screensDidSleepNotification {
                     self.cancelWakeChecks()
+                    self.retry?.cancel()
+                    self.onDisplaySleep?(true)
                     self.wakeUntil = 0
                     self.displayWork?.cancel()
                     self.wm.displayTransition = true
@@ -114,6 +134,9 @@ final class WindowEvents {
                     self.wm.displayTransition = true
                     self.cancelWakeChecks()
                     let now = ProcessInfo.processInfo.systemUptime
+                    self.displayPollStarted = now
+                    self.onDisplaySleep?(false)
+                    self.noteActivity()
                     self.wakeUntil = now + 9
                     self.wm.beginWake(until:self.wakeUntil)
                     self.earlyRepair = nil
@@ -132,15 +155,49 @@ final class WindowEvents {
                       app.processIdentifier != getpid() else { return }
                 let pid = app.processIdentifier
                 if note.name == NSWorkspace.didTerminateApplicationNotification {
-                    self.wm.applicationTerminated(pid)
-                    self.detach(pid)
+                    // A delayed termination event must not detach a replacement PID's observer.
+                    if self.observedApps[pid] == nil || self.observedApps[pid]?.launchDate == app.launchDate {
+                        self.wm.applicationTerminated(pid)
+                        self.detach(pid)
+                    }
                 } else { self.attach(pid) }
+                if note.name == NSWorkspace.didActivateApplicationNotification { self.noteActivity() }
                 self.schedule(pid)
                 self.requestRaise()
             })
         }
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
             attach(app.processIdentifier)
+        }
+    }
+
+    private func auditManagedApps() {
+        guard !recovering, !wm.arranging, !wm.overviewActive, pending == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastReconcile >= 30 {
+            lastReconcile = now
+            // Workspace launch/termination notifications can be missed across sleep.
+            // Reconcile only confirmed dead/replaced processes, not an AX timeout.
+            for (pid, old) in Array(observedApps) {
+                let live = NSRunningApplication(processIdentifier:pid)
+                if old.isTerminated || live == nil || live?.isTerminated == true ||
+                   live?.launchDate != old.launchDate {
+                    detach(pid)
+                    if live == nil || live?.isTerminated == true { wm.applicationTerminated(pid) }
+                    else { attach(pid) }
+                    schedule(pid)
+                }
+            }
+        }
+        let interval = now < activityUntil ? 1.5 : 3.0
+        guard now - lastAudit >= interval - 0.1 else { return }
+        lastAudit = now
+        let visible = Set(wm.order.filter { wm.spaces.visible(wm.spaces.owner[$0]) }.map(\.pid))
+        for pid in visible { schedule(pid) }
+        if now - lastHiddenAudit >= 10 {
+            lastHiddenAudit = now
+            let hidden = Set(wm.order.map(\.pid)).subtracting(visible)
+            if let pid = hiddenCursor.next(hidden) { schedule(pid) }
         }
     }
 
@@ -166,7 +223,8 @@ final class WindowEvents {
 
     @objc private func displayChanged() {
         wm.displayTransition = true
-        recovery.change(at:ProcessInfo.processInfo.systemUptime)
+        displayPollStarted = ProcessInfo.processInfo.systemUptime
+        recovery.change(at:displayPollStarted)
         checkDisplays()
     }
 
@@ -201,11 +259,17 @@ final class WindowEvents {
         }
         let work = DispatchWorkItem { [weak self] in self?.checkDisplays() }
         displayWork = work
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.25,execute:work)
+        let interval = ProcessInfo.processInfo.systemUptime - displayPollStarted < 10 ? 0.25 : 1.0
+        DispatchQueue.main.asyncAfter(deadline:.now()+interval,execute:work)
     }
 
     private func attach(_ pid: pid_t) {
-        guard pid > 0, pid != getpid(), observers[pid] == nil else { return }
+        guard pid > 0, pid != getpid(),
+              let app = NSRunningApplication(processIdentifier:pid), !app.isTerminated else { return }
+        if let old = observedApps[pid] {
+            if !old.isTerminated, old.launchDate == app.launchDate { return }
+            detach(pid)
+        }
         var result: AXObserver?
         let code = AXObserverCreate(pid, { observer, element, _, context in
             guard let context else { return }
@@ -231,28 +295,47 @@ final class WindowEvents {
         }
         guard subscribed else { return }
         observers[pid] = observer
+        observedApps[pid] = app
         CFRunLoopAddSource(CFRunLoopGetMain(),AXObserverGetRunLoopSource(observer),.commonModes)
     }
 
     private func detach(_ pid: pid_t) {
+        observedApps[pid] = nil
         if let observer = observers.removeValue(forKey:pid) {
             CFRunLoopRemoveSource(CFRunLoopGetMain(),AXObserverGetRunLoopSource(observer),.commonModes)
         }
     }
 
-    private func schedule(_ pid: pid_t) {
+    private func schedule(_ pid: pid_t, delay: Double = 0.08) {
         guard fixture == nil || fixture == pid else { return }
         dirty.insert(pid)
         if recovering || pending != nil { return }
         let work = DispatchWorkItem { [weak self] in self?.flush() }
         pending = work
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.08,execute:work)
+        pendingDelayed = delay > 0.08
+        DispatchQueue.main.asyncAfter(deadline:.now()+delay,execute:work)
+    }
+
+    /// Arrangement completion, drag completion and Overview exit wake a deferred scan.
+    func flushSoon() {
+        guard !recovering, !wm.arranging, !wm.overviewActive,
+              !(dragged && NSEvent.pressedMouseButtons != 0), let first = dirty.first else { return }
+        if pendingDelayed {
+            pending?.cancel()
+            pending = nil
+            pendingDelayed = false
+        }
+        schedule(first)
     }
 
     private func flush() {
         pending = nil
+        pendingDelayed = false
         guard !recovering, let first = dirty.first else { return }
-        if wm.arranging || wm.overviewActive || (dragged && NSEvent.pressedMouseButtons != 0) { schedule(first); return }
+        if wm.arranging || wm.overviewActive || (dragged && NSEvent.pressedMouseButtons != 0) {
+            schedule(first,delay:0.30)
+            return
+        }
         let pids = dirty
         dirty.removeAll()
         wm.syncFocus()

@@ -94,6 +94,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
         updateTitle()
         guard active, !events.recovering else { return }
         events.requestRaise()
+        events.flushSoon()
         if let n = pending.take() { selectWorkspace(n) }
         else if let key = pendingDirection {
             pendingDirection = nil
@@ -205,8 +206,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
         if !resumed { windows.syncFocus() }
         windows.recoverTrial()
         active = true
+        overview = Overview(windows) { [weak self] in
+            self?.updateTitle()
+            self?.events.flushSoon()
+        }
+        events.onActivity = { [weak self] in self?.overview?.noteActivity() }
+        events.onDisplaySleep = { [weak self] sleeping in self?.overview?.setSleeping(sleeping) }
         events.start()
-        overview = Overview(windows) { [weak self] in self?.updateTitle() }
         install(bindings)
         if bundled || CommandLine.arguments.contains("--balance") {
             windows.apply()
@@ -365,6 +371,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSM
 
     func handle(_ id: Int) {
         guard active else { return }
+        events.noteActivity()
         guard AXIsProcessTrusted() else { updateTitle(); return }
         guard !windows.overviewActive, let command = commands[id] else { return }
         if events.recovering {
@@ -464,6 +471,13 @@ labEntry()
 #endif
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+if Bundle.main.bundleURL.pathExtension == "app",
+   let id = Bundle.main.bundleIdentifier,
+   NSRunningApplication.runningApplications(withBundleIdentifier:id).contains(where: {
+       $0.processIdentifier != getpid() && !$0.isTerminated
+   }) {
+    exit(0)
+}
 let delegate = Delegate()
 app.delegate = delegate
 app.run()

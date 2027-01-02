@@ -8,7 +8,7 @@ final class WorkspaceIndicator {
     func clear() {
         dismissal?.cancel()
         dismissal = nil
-        panels.forEach { $0.orderOut(nil) }
+        panels.forEach { $0.close() }
         panels.removeAll()
     }
 
@@ -16,6 +16,7 @@ final class WorkspaceIndicator {
         let frame = screen.visibleFrame.insetBy(dx: 5, dy: 5)
         let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -54,7 +55,7 @@ final class WorkspaceIndicator {
                 context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.15
                 fading.forEach { $0.animator().alphaValue = 0 }
             } completionHandler: {
-                fading.forEach { $0.orderOut(nil) }
+                fading.forEach { $0.close() }
             }
         }
         dismissal = task

@@ -51,6 +51,11 @@ public struct VerifiedLayouts<ID: Equatable> {
         }
     }
 
+    /// A closed window invalidates a layout's exact group and its undo geometry.
+    public mutating func forget(_ id: ID) {
+        for n in Array(entries.keys) where entries[n]?.ids.contains(id) == true { entries[n] = nil }
+    }
+
     public mutating func replace(_ old: ID, with new: ID) {
         for n in Array(entries.keys) {
             if let i = entries[n]?.ids.firstIndex(of:old) { entries[n]?.ids[i] = new }

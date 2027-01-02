@@ -204,6 +204,11 @@ final class Windows {
     func applicationTerminated(_ pid: pid_t) {
         launchWorkspaces.terminated(pid)
         chromePanels = chromePanels.filter { $0.pid != pid }
+        // Do not discard an entry for a newer process which reused the PID.
+        if let hidden = hiddenByUs[pid], hidden.isTerminated {
+            hiddenByUs[pid] = nil
+            revealing.remove(pid)
+        }
     }
 
     private func chromePanel(_ w: Window, stack: WindowStack = WindowStack()) -> Bool {
@@ -337,6 +342,11 @@ final class Windows {
             Trace.log("forget invalidAX id=\(CFHash(w.ax)) owner=\(String(describing:spaces.owner[w])) shown=\(spaces.shown)")
             terminals[w] = nil
             awaitingTerminals.remove(w)
+            verified.forget(w)
+            adjusted.forget(w)
+            history.forget(w)
+            lastVisible.remove(w)
+            switchGlobals.removeAll { $0 == w }
             spaces.forget(w)
             saved[w] = nil
             modes[w] = nil
